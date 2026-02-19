@@ -1,0 +1,11 @@
+Flask
+flask_sqlalchemy
+Flask-Migrate
+Flask-CORS
+PyMySQL
+cryptography
+Pillow
+python-dotenv
+gunicorn
+pymysql
+requests
