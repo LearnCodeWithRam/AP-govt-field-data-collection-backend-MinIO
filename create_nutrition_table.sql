@@ -5,6 +5,10 @@ CREATE TABLE IF NOT EXISTS nutrition_records (
     record_id VARCHAR(36) PRIMARY KEY,
     metadata_fingerprint VARCHAR(64) NOT NULL,
     
+    -- Duplicate tracking
+    is_duplicate BOOLEAN NOT NULL DEFAULT FALSE,
+    duplicate_of_ids TEXT NULL,
+    
     -- Metadata fields
     timestamp VARCHAR(50) NOT NULL,
     age_month INT NOT NULL,
@@ -30,5 +34,6 @@ CREATE TABLE IF NOT EXISTS nutrition_records (
     
     -- Indexes
     INDEX idx_metadata_fingerprint (metadata_fingerprint),
-    INDEX idx_upload_status (upload_status)
+    INDEX idx_upload_status (upload_status),
+    INDEX idx_is_duplicate (is_duplicate)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

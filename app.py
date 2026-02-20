@@ -74,6 +74,10 @@ class NutritionRecord(db.Model):
 
     record_id = db.Column(db.String(36), primary_key=True)
     metadata_fingerprint = db.Column(db.String(64), nullable=False, index=True)
+    
+    # Duplicate tracking
+    is_duplicate = db.Column(db.Boolean, nullable=False, default=False)
+    duplicate_of_ids = db.Column(db.Text, nullable=True)  # Comma-separated list of duplicate record IDs
 
     # Metadata fields
     timestamp = db.Column(db.String(50), nullable=False)
@@ -394,6 +398,8 @@ class RecordService:
             new_record = NutritionRecord(
                 record_id=record_id,
                 metadata_fingerprint=fingerprint,
+                is_duplicate=len(existing_records) > 0,
+                duplicate_of_ids=','.join([r.record_id for r in existing_records]) if existing_records else None,
                 timestamp=metadata['timestamp'],
                 age_month=int(metadata['age_month']),
                 gender=metadata['gender'],
@@ -778,10 +784,10 @@ def download_all_nutrition_records():
 
         with zipfile.ZipFile(main_zip_path, 'w', zipfile.ZIP_DEFLATED) as main_zip:
             # Create metadata CSV
-            csv_content = "record_id,timestamp,age_month,gender,height_cm,weight_kg,muac_mm,oedema_checked_binary,nutrition_status,upload_status,image1_uploaded,image2_uploaded,created_at,updated_at\n"
+            csv_content = "record_id,timestamp,age_month,gender,height_cm,weight_kg,muac_mm,oedema_checked_binary,nutrition_status,upload_status,image1_uploaded,image2_uploaded,is_duplicate,duplicate_of_ids,created_at,updated_at\n"
             
             for record in records:
-                csv_content += f"{record.record_id},{record.timestamp},{record.age_month},{record.gender},{record.height_cm},{record.weight_kg},{record.muac_mm},{record.oedema_checked_binary},{record.nutrition_status},{record.upload_status},{record.image1_uploaded},{record.image2_uploaded},{record.created_at},{record.updated_at}\n"
+                csv_content += f"{record.record_id},{record.timestamp},{record.age_month},{record.gender},{record.height_cm},{record.weight_kg},{record.muac_mm},{record.oedema_checked_binary},{record.nutrition_status},{record.upload_status},{record.image1_uploaded},{record.image2_uploaded},{record.is_duplicate},{record.duplicate_of_ids or ''},{record.created_at},{record.updated_at}\n"
                 
                 # Add Image1
                 if record.image1_path and os.path.exists(record.image1_path):
@@ -814,6 +820,8 @@ def download_all_nutrition_records():
                     'upload_status': record.upload_status,
                     'image1_uploaded': record.image1_uploaded,
                     'image2_uploaded': record.image2_uploaded,
+                    'is_duplicate': record.is_duplicate,
+                    'duplicate_of_ids': record.duplicate_of_ids,
                     'image1_path': f"{record.record_id}/image1_without_ruler.jpg" if record.image1_uploaded else None,
                     'image2_path': f"{record.record_id}/image2_with_ruler.jpg" if record.image2_uploaded else None,
                     'created_at': record.created_at.isoformat() if record.created_at else None,
