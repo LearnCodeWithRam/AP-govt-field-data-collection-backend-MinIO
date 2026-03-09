@@ -15,6 +15,7 @@ import zipfile
 from datetime import datetime
 import tempfile
 import shutil
+import boto3
 
 from dotenv import load_dotenv
 from urllib.parse import quote_plus
@@ -26,27 +27,41 @@ app = Flask(__name__)
 
 # Configuration
 class Config:
-    # Database configuration
-    MYSQL_HOST = os.getenv('MYSQL_HOST', 'localhost')
-    MYSQL_USER = os.getenv('MYSQL_USER', 'root')
-    MYSQL_PASSWORD = os.getenv('MYSQL_PASSWORD', 'root')
-    MYSQL_PASSWORD = quote_plus(MYSQL_PASSWORD)
-    MYSQL_DATABASE = os.getenv('MYSQL_DATABASE', 'poshan_dristi_app_db')
+    DB_USER = os.getenv("DB_USER")
+    DB_PASS = quote_plus(os.getenv("DB_PASS"))
+    DB_HOST = os.getenv("DB_HOST")
+    DB_NAME = os.getenv("DB_NAME")
 
-    SQLALCHEMY_DATABASE_URI = f'mysql+pymysql://{MYSQL_USER}:{MYSQL_PASSWORD}@{MYSQL_HOST}/{MYSQL_DATABASE}'
+    SQLALCHEMY_DATABASE_URI = f"mysql+pymysql://{DB_USER}:{DB_PASS}@{DB_HOST}:3306/{DB_NAME}"
     SQLALCHEMY_TRACK_MODIFICATIONS = False
-    
-    # File upload configuration
-    UPLOAD_FOLDER = os.getenv('UPLOAD_FOLDER', 'uploads')
-    MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16MB max file size
-    
-    # Security
-    API_KEY = os.getenv('poshan-drishti-API-Key', '12345')
 
+    MAX_CONTENT_LENGTH = 16 * 1024 * 1024
+
+    API_KEY = os.getenv("POSHAN_DRISHTI_API_KEY")
+
+    AWS_REGION = os.getenv("AWS_REGION", "ap-south-1")
+    
+    app.config["S3_BUCKET"] = os.getenv("S3_BUCKET")
+
+    # S3 client (supports IAM role if keys absent)
+    if os.getenv("AWS_ACCESS_KEY_ID"):
+        # Local development
+        app.config["s3"] = boto3.client(
+            "s3",
+            region_name=AWS_REGION,
+            aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
+            aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY")
+        )
+    else:
+        # EC2 IAM Role
+        app.config["s3"] = boto3.client(
+            "s3",
+            region_name=AWS_REGION
+        )
+   
 app.config.from_object(Config)
 
-# Ensure upload folder exists
-os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+
 
 # Initialize extensions
 db = SQLAlchemy(app)
@@ -237,132 +252,68 @@ class IdempotencyService:
 
 
 class StorageService:
-    """Service for validating nutrition record metadata and images"""
-    
+    """Handles S3 image storage"""
+
     @staticmethod
-    def validate_metadata(metadata):
-        """Validate all metadata fields according to spec requirements"""
-        errors = {}
-        
-        # Check all required fields are present
-        required_fields = ['timestamp', 'age_month', 'gender', 'height_cm', 
-                          'weight_kg', 'muac_mm', 'oedema_checked_binary', 'nutrition_status']
-        
-        for field in required_fields:
-            if field not in metadata:
-                errors[field] = f'{field} is required'
-        
-        if errors:
-            return False, errors
-        
-        # Validate timestamp (ISO 8601 format)
+    def upload_to_s3(file_bytes, key):
         try:
-            datetime.fromisoformat(metadata['timestamp'].replace('Z', '+00:00'))
-        except (ValueError, AttributeError):
-            errors['timestamp'] = 'Must be in ISO 8601 format'
-        
-        # Validate age_month (positive integer)
-        try:
-            age = int(metadata['age_month'])
-            if age <= 0:
-                errors['age_month'] = 'Must be a positive integer'
-        except (ValueError, TypeError):
-            errors['age_month'] = 'Must be a positive integer'
-        
-        # Validate gender (Male or Female)
-        if metadata['gender'] not in ['Male', 'Female']:
-            errors['gender'] = "Must be 'Male' or 'Female'"
-        
-        # Validate height_cm (positive decimal)
-        try:
-            height = float(metadata['height_cm'])
-            if height <= 0:
-                errors['height_cm'] = 'Must be a positive number'
-        except (ValueError, TypeError):
-            errors['height_cm'] = 'Must be a positive number'
-        
-        # Validate weight_kg (positive decimal)
-        try:
-            weight = float(metadata['weight_kg'])
-            if weight <= 0:
-                errors['weight_kg'] = 'Must be a positive number'
-        except (ValueError, TypeError):
-            errors['weight_kg'] = 'Must be a positive number'
-        
-        # Validate muac_mm (positive integer)
-        try:
-            muac = int(metadata['muac_mm'])
-            if muac <= 0:
-                errors['muac_mm'] = 'Must be a positive integer'
-        except (ValueError, TypeError):
-            errors['muac_mm'] = 'Must be a positive integer'
-        
-        # Validate oedema_checked_binary (boolean)
-        if not isinstance(metadata['oedema_checked_binary'], bool):
-            errors['oedema_checked_binary'] = 'Must be a boolean value'
-        
-        # Validate nutrition_status (non-empty string)
-        if not isinstance(metadata['nutrition_status'], str) or not metadata['nutrition_status'].strip():
-            errors['nutrition_status'] = 'Must be a non-empty string'
-        
-        if errors:
-            return False, errors
-        
-        return True, None
-    
-    @staticmethod
-    def validate_image(file_data):
-        """Validate image file data"""
-        if not file_data or len(file_data) == 0:
-            return False, 'Image file is empty'
-        
-        if len(file_data) > app.config['MAX_CONTENT_LENGTH']:
-            return False, 'Image file too large (max 16MB)'
-        
-        try:
-            image = Image.open(io.BytesIO(file_data))
-            image.verify()
-            return True, None
+            app.config["s3"].put_object(
+                Bucket=app.config["S3_BUCKET"],
+                Key=key,
+                Body=file_bytes,
+                ContentType="image/jpeg"
+            )
+
+            url = f"https://{app.config['S3_BUCKET']}.s3.{app.config['AWS_REGION']}.amazonaws.com/{key}"
+
+            return True, url
+
         except Exception as e:
-            return False, f'Invalid image data: {str(e)}'
+            logger.error(f"S3 upload failed: {e}")
+            return False, str(e)
 
-
-
-
-class StorageService:
-    """Service for storing nutrition record images"""
-    
     @staticmethod
     def store_image1(record_id, image_data):
-        """Store Image1 (without ruler) for a record"""
-        try:
-            record_dir = os.path.join(app.config['UPLOAD_FOLDER'], 'nutrition_records', record_id)
-            os.makedirs(record_dir, exist_ok=True)
-            
-            image_path = os.path.join(record_dir, 'image1.jpg')
-            with open(image_path, 'wb') as f:
-                f.write(image_data)
-            
-            return True, image_path
-        except Exception as e:
-            logger.error(f"Failed to store image1: {e}")
-            return False, str(e)
-    
+
+        key = f"nutrition_records/{record_id}/image1.jpg"
+
+        return StorageService.upload_to_s3(image_data, key)
+
     @staticmethod
     def store_image2(record_id, image_data):
-        """Store Image2 (with ruler) for a record"""
+
+        key = f"nutrition_records/{record_id}/image2.jpg"
+
+        return StorageService.upload_to_s3(image_data, key)
+
+    @staticmethod
+    def extract_key_from_url(url):
+        """Convert full S3 URL to key"""
         try:
-            record_dir = os.path.join(app.config['UPLOAD_FOLDER'], 'nutrition_records', record_id)
-            os.makedirs(record_dir, exist_ok=True)
-            
-            image_path = os.path.join(record_dir, 'image2.jpg')
-            with open(image_path, 'wb') as f:
-                f.write(image_data)
-            
-            return True, image_path
+            prefix = f"https://{app.config['S3_BUCKET']}.s3.{app.config['AWS_REGION']}.amazonaws.com/"
+            return url.replace(prefix, "")
+        except Exception:
+            return None
+
+    @staticmethod
+    def delete_from_s3(url):
+
+        try:
+            key = StorageService.extract_key_from_url(url)
+
+            if not key:
+                return False
+
+            app.config["s3"].delete_object(
+                Bucket=app.config["S3_BUCKET"],
+                Key=key
+            )
+
+            return True
+
         except Exception as e:
-            logger.error(f"Failed to store image2: {e}")
-            return False, str(e)
+            logger.error(f"S3 delete failed: {e}")
+            return False
 
 
 class RecordService:
@@ -451,6 +402,97 @@ class RecordService:
             return False, {'error': 'INTERNAL_ERROR', 'message': 'An internal error occurred'}, 500
     
     @staticmethod
+    def create_complete_record(metadata, image1_data, image2_data):
+        """Create a complete nutrition record with both images in one operation"""
+        try:
+            # Validate metadata
+            is_valid, errors = ValidationService.validate_metadata(metadata)
+            if not is_valid:
+                return False, {'error': 'VALIDATION_ERROR', 'message': 'Invalid metadata fields', 'field_errors': errors}, 400
+            
+            # Validate both images
+            is_valid, error_msg = ValidationService.validate_image(image1_data)
+            if not is_valid:
+                return False, {'error': 'VALIDATION_ERROR', 'message': error_msg}, 400
+            
+            is_valid, error_msg = ValidationService.validate_image(image2_data)
+            if not is_valid:
+                return False, {'error': 'VALIDATION_ERROR', 'message': error_msg}, 400
+            
+            # Check for duplicate using fingerprint
+            fingerprint = IdempotencyService.compute_metadata_fingerprint(metadata)
+            existing_records = IdempotencyService.find_duplicate_records(fingerprint)
+            
+            # Generate unique record_id
+            record_id = str(uuid.uuid4())[:6]
+            
+            # Store both images
+            success, image1_path = StorageService.store_image1(record_id, image1_data)
+            if not success:
+                return False, {'error': 'STORAGE_ERROR', 'message': f'Failed to store image1: {image1_path}'}, 500
+            
+            success, image2_path = StorageService.store_image2(record_id, image2_data)
+            if not success:
+                return False, {'error': 'STORAGE_ERROR', 'message': f'Failed to store image2: {image2_path}'}, 500
+            
+            # Create database record with COMPLETE status
+            new_record = NutritionRecord(
+                record_id=record_id,
+                metadata_fingerprint=fingerprint,
+                is_duplicate=len(existing_records) > 0,
+                duplicate_of_ids=','.join([r.record_id for r in existing_records]) if existing_records else None,
+                timestamp=metadata['timestamp'],
+                age_month=int(metadata['age_month']),
+                gender=metadata['gender'],
+                height_cm=float(metadata['height_cm']),
+                weight_kg=float(metadata['weight_kg']),
+                muac_mm=int(metadata['muac_mm']),
+                oedema_checked_binary=bool(metadata['oedema_checked_binary']),
+                nutrition_status=metadata['nutrition_status'],
+                upload_status='COMPLETE',
+                image1_uploaded=True,
+                image2_uploaded=True,
+                image1_path=image1_path,
+                image2_path=image2_path
+            )
+            
+            db.session.add(new_record)
+            db.session.commit()
+            
+            # Determine response based on duplicates
+            if existing_records:
+                duplicate_ids = [record.record_id for record in existing_records]
+                logger.warning(f"Duplicate nutritional data detected for new record {record_id}. Similar records: {duplicate_ids}")
+                
+                return True, {
+                    'status': 'SUCCESS_WITH_WARNING',
+                    'status_code': '201',
+                    'record_id': record_id,
+                    'upload_status': 'COMPLETE',
+                    'image1_uploaded': True,
+                    'image2_uploaded': True,
+                    'warning': 'Duplicate nutritional data detected',
+                    'message': f'Record created successfully, but similar data already exists in records: {", ".join(duplicate_ids)}',
+                    'duplicate_record_ids': duplicate_ids
+                }, 201
+            else:
+                logger.info(f"Complete nutrition record created: {record_id}")
+                
+                return True, {
+                    'status': 'SUCCESS',
+                    'status_code': '201',
+                    'record_id': record_id,
+                    'upload_status': 'COMPLETE',
+                    'image1_uploaded': True,
+                    'image2_uploaded': True
+                }, 201
+            
+        except Exception as e:
+            db.session.rollback()
+            logger.error(f"Failed to create complete record: {e}")
+            return False, {'error': 'INTERNAL_ERROR', 'message': 'An internal error occurred'}, 500
+    
+    @staticmethod
     def upload_image2(record_id, image2_data):
         """Upload Image2 (with ruler) to existing record"""
         try:
@@ -525,103 +567,140 @@ class RecordService:
 
     @staticmethod
     def delete_record(record_id):
-        """Delete a nutrition record and its associated images"""
+
         try:
             record = NutritionRecord.query.filter_by(record_id=record_id).first()
-            
-            if not record:
-                return False, {'error': 'NOT_FOUND', 'message': 'Record not found', 'record_id': record_id}, 404
-            
-            # Delete image files from file system
-            deleted_images = []
-            
-            if record.image1_path and os.path.exists(record.image1_path):
-                try:
-                    os.remove(record.image1_path)
-                    deleted_images.append('image1')
-                except Exception as e:
-                    logger.warning(f"Failed to delete image1 file: {e}")
-            
-            if record.image2_path and os.path.exists(record.image2_path):
-                try:
-                    os.remove(record.image2_path)
-                    deleted_images.append('image2')
-                except Exception as e:
-                    logger.warning(f"Failed to delete image2 file: {e}")
-            
-            # Delete record folder if empty
-            if record.image1_path:
-                record_folder = os.path.dirname(record.image1_path)
-                try:
-                    if os.path.exists(record_folder) and not os.listdir(record_folder):
-                        os.rmdir(record_folder)
-                except Exception as e:
-                    logger.warning(f"Failed to delete record folder: {e}")
-            
-            # Delete database record
-            db.session.delete(record)
-            db.session.commit()
-            
-            logger.info(f"Nutrition record deleted: {record_id}")
-            
-            return True, {
-                'status': 'SUCCESS',
-                'message': 'Record deleted successfully',
-                'record_id': record_id,
-                'deleted_images': deleted_images
-            }, 200
-            
-        except Exception as e:
-            db.session.rollback()
-            logger.error(f"Failed to delete record: {e}")
-            return False, {'error': 'INTERNAL_ERROR', 'message': 'An internal error occurred'}, 500
 
             if not record:
                 return False, {'error': 'NOT_FOUND', 'message': 'Record not found', 'record_id': record_id}, 404
 
-            # Delete image files from file system
             deleted_images = []
 
-            if record.image1_path and os.path.exists(record.image1_path):
-                try:
-                    os.remove(record.image1_path)
-                    deleted_images.append('image1')
-                except Exception as e:
-                    logger.warning(f"Failed to delete image1 file: {e}")
-
-            if record.image2_path and os.path.exists(record.image2_path):
-                try:
-                    os.remove(record.image2_path)
-                    deleted_images.append('image2')
-                except Exception as e:
-                    logger.warning(f"Failed to delete image2 file: {e}")
-
-            # Delete record folder if empty
+            # Delete image1 from S3
             if record.image1_path:
-                record_folder = os.path.dirname(record.image1_path)
-                try:
-                    if os.path.exists(record_folder) and not os.listdir(record_folder):
-                        os.rmdir(record_folder)
-                except Exception as e:
-                    logger.warning(f"Failed to delete record folder: {e}")
+                if StorageService.delete_from_s3(record.image1_path):
+                    deleted_images.append("image1")
 
-            # Delete database record
+            # Delete image2 from S3
+            if record.image2_path:
+                if StorageService.delete_from_s3(record.image2_path):
+                    deleted_images.append("image2")
+
             db.session.delete(record)
             db.session.commit()
 
             logger.info(f"Nutrition record deleted: {record_id}")
 
             return True, {
-                'status': 'SUCCESS',
-                'message': 'Record deleted successfully',
-                'record_id': record_id,
-                'deleted_images': deleted_images
+                "status": "SUCCESS",
+                "message": "Record deleted successfully",
+                "record_id": record_id,
+                "deleted_images": deleted_images
             }, 200
 
         except Exception as e:
             db.session.rollback()
             logger.error(f"Failed to delete record: {e}")
-            return False, {'error': 'INTERNAL_ERROR', 'message': 'An internal error occurred'}, 500
+
+            return False, {
+                "error": "INTERNAL_ERROR",
+                "message": "An internal error occurred"
+            }, 500
+
+
+    @staticmethod
+    def create_complete_record(metadata, image1_data, image2_data):
+        """Create a complete nutrition record with both images in one operation"""
+        try:
+            # Validate metadata
+            is_valid, errors = ValidationService.validate_metadata(metadata)
+            if not is_valid:
+                return False, {'error': 'VALIDATION_ERROR','status_code':'400', 'message': 'Invalid metadata fields', 'field_errors': errors}, 400
+
+            # Validate both images
+            is_valid, error_msg = ValidationService.validate_image(image1_data)
+            if not is_valid:
+                return False, {'error': 'VALIDATION_ERROR','status_code':'400', 'message': error_msg}, 400
+
+            is_valid, error_msg = ValidationService.validate_image(image2_data)
+            if not is_valid:
+                return False, {'error': 'VALIDATION_ERROR', 'status_code':'400','message': error_msg}, 400
+
+            # Check for duplicate using fingerprint
+            fingerprint = IdempotencyService.compute_metadata_fingerprint(metadata)
+            existing_records = IdempotencyService.find_duplicate_records(fingerprint)
+
+            # Generate unique record_id
+            record_id = str(uuid.uuid4())[:6]
+
+            # Store both images
+            success, image1_path = StorageService.store_image1(record_id, image1_data)
+            if not success:
+                return False, {'error': 'STORAGE_ERROR', 'status_code':'500','message': f'Failed to store image1: {image1_path}'}, 500
+
+            success, image2_path = StorageService.store_image2(record_id, image2_data)
+            if not success:
+                return False, {'error': 'STORAGE_ERROR', 'status_code':'500','message': f'Failed to store image2: {image2_path}'}, 500
+
+            # Create database record with COMPLETE status
+            new_record = NutritionRecord(
+                record_id=record_id,
+                metadata_fingerprint=fingerprint,
+                is_duplicate=len(existing_records) > 0,
+                duplicate_of_ids=','.join([r.record_id for r in existing_records]) if existing_records else None,
+                timestamp=metadata['timestamp'],
+                age_month=int(metadata['age_month']),
+                gender=metadata['gender'],
+                height_cm=float(metadata['height_cm']),
+                weight_kg=float(metadata['weight_kg']),
+                muac_mm=int(metadata['muac_mm']),
+                oedema_checked_binary=bool(metadata['oedema_checked_binary']),
+                nutrition_status=metadata['nutrition_status'],
+                upload_status='COMPLETE',
+                image1_uploaded=True,
+                image2_uploaded=True,
+
+                image1_path=image1_path,
+                image2_path=image2_path
+            )
+
+            db.session.add(new_record)
+            db.session.commit()
+
+            # Determine response based on duplicates
+            if existing_records:
+                duplicate_ids = [record.record_id for record in existing_records]
+                logger.warning(f"Duplicate nutritional data detected for new record {record_id}. Similar records: {duplicate_ids}")
+
+                return True, {
+                    'status': 'SUCCESS_WITH_WARNING',
+                    'status_code': '201',
+                    'record_id': record_id,
+                    'upload_status': 'COMPLETE',
+                    'image1_uploaded': True,
+                    'image2_uploaded': True,
+                    'is_duplicate':True,
+                    'message': f'Record created successfully, but similar data already exists in records: {", ".join(duplicate_ids)}',
+                    'duplicate_record_ids': duplicate_ids
+                }, 201
+            else:
+                logger.info(f"Complete nutrition record created: {record_id}")
+
+                return True, {
+                    'status': 'SUCCESS',
+                    'status_code': '201',
+                    'record_id': record_id,
+                    'upload_status': 'COMPLETE',
+                    'image1_uploaded': True,
+                    'image2_uploaded': True,
+                    'is_duplicate':False
+                }, 201
+
+        except Exception as e:
+            db.session.rollback()
+            logger.error(f"Failed to create complete record: {e}")
+            return False, {'error': 'INTERNAL_ERROR', 'status_code':'500','message': 'An internal error occurred'}, 500
+
 
 
 
@@ -666,78 +745,172 @@ def health_check():
             'database': 'disconnected'
         }), 503
 
+@app.route('/', methods=['GET'])
+def health_check_home():
+    """Health check endpoint"""
+    try:
+        db.session.execute(db.text('SELECT 1'))
+        return jsonify({
+            'status': 'healthy',
+            'timestamp': datetime.utcnow().isoformat(),
+            'database': 'connected and server is running.'
+        }), 200
+    except Exception as e:
+        logger.error(f"Health check failed: {e}")
+        return jsonify({
+            'status': 'unhealthy',
+            'timestamp': datetime.utcnow().isoformat(),
+            'database': 'disconnected'
+        }), 503
 
-@app.route('/api/v1/records/create', methods=['POST'])
+
+
+
+
+@app.route('/api/v1/records/create-complete', methods=['POST'])
 @require_api_key
-def create_nutrition_record():
+def create_complete_nutrition_record():
     """
-    Create nutrition record with metadata and Image1 (without ruler)
-    Endpoint: POST /api/v1/records/create
+    Create complete nutrition record with metadata and both images in one request
+    Endpoint: POST /api/v1/records/create-complete
     Content-Type: multipart/form-data
     """
     try:
+        # Validate presence of all required fields
         if 'metadata' not in request.form:
-            return jsonify({'error': 'Metadata is required'}), 400
+            return jsonify({'error': 'MISSING_FIELD','status_code':'400', 'message': 'Metadata is required'}), 400
         
         if 'photo_without_ruler_image1' not in request.files:
-            return jsonify({'error': 'Image1 (photo_without_ruler_image1) is required'}), 400
-        
-        try:
-            metadata = json.loads(request.form['metadata'])
-        except json.JSONDecodeError:
-            return jsonify({'error': 'Invalid JSON in metadata field'}), 400
-        
-        image1_file = request.files['photo_without_ruler_image1']
-        if image1_file.filename == '':
-            return jsonify({'error': 'No image file selected'}), 400
-        
-        image1_data = image1_file.read()
-        
-        success, response_data, status_code = RecordService.create_record(metadata, image1_data)
-        return jsonify(response_data), status_code
-        
-    except Exception as e:
-        logger.error(f"Create nutrition record error: {e}")
-        return jsonify({'error': 'INTERNAL_ERROR', 'message': 'An internal error occurred'}), 500
-
-
-@app.route('/api/v1/records/upload-image2', methods=['POST'])
-@require_api_key
-def upload_image2_to_record():
-    """
-    Upload Image2 (with ruler) to existing nutrition record
-    Endpoint: POST /api/v1/records/upload-image2
-    Content-Type: multipart/form-data
-    """
-    try:
-        if 'metadata' not in request.form:
-            return jsonify({'error': 'Metadata with record_id is required'}), 400
+            return jsonify({'error': 'MISSING_FIELD', 'status_code':'400','message': 'Image1 (photo_without_ruler_image1) is required'}), 400
         
         if 'photo_with_ruler_image2' not in request.files:
-            return jsonify({'error': 'Image2 (photo_with_ruler_image2) is required'}), 400
+            return jsonify({'error': 'MISSING_FIELD', 'status_code':'400','message': 'Image2 (photo_with_ruler_image2) is required'}), 400
         
+        # Parse metadata JSON
         try:
             metadata = json.loads(request.form['metadata'])
         except json.JSONDecodeError:
-            return jsonify({'error': 'Invalid JSON in metadata field'}), 400
+            return jsonify({'error': 'INVALID_JSON', 'status_code':'400','message': 'Invalid JSON in metadata field'}), 400
         
-        if 'record_id' not in metadata:
-            return jsonify({'error': 'record_id is required in metadata'}), 400
-        
-        record_id = metadata['record_id']
-        
+        # Get image files
+        image1_file = request.files['photo_without_ruler_image1']
         image2_file = request.files['photo_with_ruler_image2']
-        if image2_file.filename == '':
-            return jsonify({'error': 'No image file selected'}), 400
         
+        if image1_file.filename == '':
+            return jsonify({'error': 'VALIDATION_ERROR', 'status_code':'400','message': 'No image1 file selected'}), 400
+        
+        if image2_file.filename == '':
+            return jsonify({'error': 'VALIDATION_ERROR', 'status_code':'400','message': 'No image2 file selected'}), 400
+        
+        # Read image data
+        image1_data = image1_file.read()
         image2_data = image2_file.read()
         
-        success, response_data, status_code = RecordService.upload_image2(record_id, image2_data)
+        # Call service to create complete record
+        success, response_data, status_code = RecordService.create_complete_record(
+            metadata, image1_data, image2_data
+        )
+        
         return jsonify(response_data), status_code
         
     except Exception as e:
-        logger.error(f"Upload image2 error: {e}")
+        db.session.rollback()
+        logger.error(f"Create complete nutrition record error: {e}")
         return jsonify({'error': 'INTERNAL_ERROR', 'message': 'An internal error occurred'}), 500
+
+
+@app.route('/api/v1/records/sync-complete', methods=['POST'])
+@require_api_key
+def sync_complete_nutrition_record():
+    """
+    Create complete nutrition record with sync flag for mobile offline sync
+    Endpoint: POST /api/v1/records/sync-complete
+    Content-Type: multipart/form-data
+    Timeout: 5 minutes (300 seconds) - configure in Gunicorn/nginx
+    """
+    try:
+        # Validate presence of all required fields
+        if 'metadata' not in request.form:
+            return jsonify({
+                'error': 'MISSING_FIELD',
+                'status_code': '400',
+                'message': 'Metadata is required',
+                'is_synced': False
+            }), 400
+        
+        if 'photo_without_ruler_image1' not in request.files:
+            return jsonify({
+                'error': 'MISSING_FIELD',
+                'status_code': '400',
+                'message': 'Image1 (photo_without_ruler_image1) is required',
+                'is_synced': False
+            }), 400
+        
+        if 'photo_with_ruler_image2' not in request.files:
+            return jsonify({
+                'error': 'MISSING_FIELD',
+                'status_code': '400',
+                'message': 'Image2 (photo_with_ruler_image2) is required',
+                'is_synced': False
+            }), 400
+        
+        # Parse metadata JSON
+        try:
+            metadata = json.loads(request.form['metadata'])
+        except json.JSONDecodeError:
+            return jsonify({
+                'error': 'INVALID_JSON',
+                'status_code': '400',
+                'message': 'Invalid JSON in metadata field',
+                'is_synced': False
+            }), 400
+        
+        # Get image files
+        image1_file = request.files['photo_without_ruler_image1']
+        image2_file = request.files['photo_with_ruler_image2']
+        
+        if image1_file.filename == '':
+            return jsonify({
+                'error': 'VALIDATION_ERROR',
+                'status_code': '400',
+                'message': 'No image1 file selected',
+                'is_synced': False
+            }), 400
+        
+        if image2_file.filename == '':
+            return jsonify({
+                'error': 'VALIDATION_ERROR',
+                'status_code': '400',
+                'message': 'No image2 file selected',
+                'is_synced': False
+            }), 400
+        
+        # Read image data
+        image1_data = image1_file.read()
+        image2_data = image2_file.read()
+        
+        # Call service to create complete record
+        success, response_data, status_code = RecordService.create_complete_record(
+            metadata, image1_data, image2_data
+        )
+        
+        # Add is_synced flag to response
+        if success and status_code == 201:
+            response_data['is_synced'] = True
+            logger.info(f"Record {response_data.get('record_id')} synced successfully")
+        else:
+            response_data['is_synced'] = False
+        
+        return jsonify(response_data), status_code
+        
+    except Exception as e:
+        db.session.rollback()
+        logger.error(f"Sync complete nutrition record error: {e}")
+        return jsonify({
+            'error': 'INTERNAL_ERROR',
+            'message': 'An internal error occurred',
+            'is_synced': False
+        }), 500
 
 
 @app.route('/api/v1/records/status/<record_id>', methods=['GET'])
@@ -769,6 +942,8 @@ def delete_nutrition_record(record_id):
         return jsonify({'error': 'INTERNAL_ERROR', 'message': 'An internal error occurred'}), 500
 
 
+
+
 @app.route('/api/v1/records/download/all', methods=['GET'])
 @require_api_key
 def download_all_nutrition_records():
@@ -782,30 +957,71 @@ def download_all_nutrition_records():
         if not records:
             return jsonify({'error': 'No nutrition records found'}), 404
 
+        s3 = app.config["s3"]
+        bucket = app.config["S3_BUCKET"]
+
         with zipfile.ZipFile(main_zip_path, 'w', zipfile.ZIP_DEFLATED) as main_zip:
-            # Create metadata CSV
+
+            # ===============================
+            # CREATE METADATA CSV
+            # ===============================
             csv_content = "record_id,timestamp,age_month,gender,height_cm,weight_kg,muac_mm,oedema_checked_binary,nutrition_status,upload_status,image1_uploaded,image2_uploaded,is_duplicate,duplicate_of_ids,created_at,updated_at\n"
-            
+
             for record in records:
+
                 csv_content += f"{record.record_id},{record.timestamp},{record.age_month},{record.gender},{record.height_cm},{record.weight_kg},{record.muac_mm},{record.oedema_checked_binary},{record.nutrition_status},{record.upload_status},{record.image1_uploaded},{record.image2_uploaded},{record.is_duplicate},{record.duplicate_of_ids or ''},{record.created_at},{record.updated_at}\n"
-                
-                # Add Image1
-                if record.image1_path and os.path.exists(record.image1_path):
-                    with open(record.image1_path, 'rb') as img_file:
+
+                # ===============================
+                # DOWNLOAD IMAGE1 FROM S3
+                # ===============================
+                if record.image1_uploaded and record.image1_path:
+
+                    try:
+                        key = record.image1_path.split(f"{bucket}.s3.")[1].split(".amazonaws.com/")[1]
+
+                        response = s3.get_object(
+                            Bucket=bucket,
+                            Key=key
+                        )
+
+                        image_bytes = response["Body"].read()
+
                         zip_path = f"{record.record_id}/image1_without_ruler.jpg"
-                        main_zip.writestr(zip_path, img_file.read())
-                
-                # Add Image2
-                if record.image2_path and os.path.exists(record.image2_path):
-                    with open(record.image2_path, 'rb') as img_file:
+
+                        main_zip.writestr(zip_path, image_bytes)
+
+                    except Exception as e:
+                        logger.warning(f"Failed to fetch image1 for {record.record_id}: {e}")
+
+                # ===============================
+                # DOWNLOAD IMAGE2 FROM S3
+                # ===============================
+                if record.image2_uploaded and record.image2_path:
+
+                    try:
+                        key = record.image2_path.split(f"{bucket}.s3.")[1].split(".amazonaws.com/")[1]
+
+                        response = s3.get_object(
+                            Bucket=bucket,
+                            Key=key
+                        )
+
+                        image_bytes = response["Body"].read()
+
                         zip_path = f"{record.record_id}/image2_with_ruler.jpg"
-                        main_zip.writestr(zip_path, img_file.read())
-            
-            # Add metadata files
+
+                        main_zip.writestr(zip_path, image_bytes)
+
+                    except Exception as e:
+                        logger.warning(f"Failed to fetch image2 for {record.record_id}: {e}")
+
             main_zip.writestr('nutrition_records_metadata.csv', csv_content)
-            
-            # Add JSON format
+
+            # ===============================
+            # CREATE JSON METADATA
+            # ===============================
             json_data = []
+
             for record in records:
                 json_data.append({
                     'record_id': record.record_id,
@@ -827,8 +1043,11 @@ def download_all_nutrition_records():
                     'created_at': record.created_at.isoformat() if record.created_at else None,
                     'updated_at': record.updated_at.isoformat() if record.updated_at else None
                 })
-            
-            main_zip.writestr('nutrition_records_metadata.json', json.dumps(json_data, indent=2))
+
+            main_zip.writestr(
+                'nutrition_records_metadata.json',
+                json.dumps(json_data, indent=2)
+            )
 
         return send_file(
             main_zip_path,
@@ -838,11 +1057,13 @@ def download_all_nutrition_records():
         )
 
     except Exception as e:
+
         logger.error(f"Download all nutrition records error: {e}")
+
         if 'temp_dir' in locals() and os.path.exists(temp_dir):
             shutil.rmtree(temp_dir, ignore_errors=True)
-        return jsonify({'error': 'Failed to create download'}), 500
 
+        return jsonify({'error': 'Failed to create download'}), 500
 
 # ============================================================================
 # DATABASE INITIALIZATION

@@ -2,24 +2,26 @@
 
 ## Overview
 
-Poshan Drishti is a Flask-based REST API for managing child nutrition records with a two-phase image upload system. Designed for offline-first mobile applications, it supports collecting nutritional data along with two images per child (without ruler and with ruler) for height estimation and malnutrition detection.
+Poshan Drishti is a Flask-based REST API for managing child nutrition records with cloud storage integration. Designed for offline-first mobile applications, it supports collecting nutritional data along with two images per child (without ruler and with ruler) for height estimation and malnutrition detection. Images are stored in AWS S3 with automatic IAM role support for EC2 deployments.
 
 ## Key Features
 
 ### Core Functionality
-- **Two-Phase Image Upload**: Separate endpoints for uploading images without ruler (Image1) and with ruler (Image2)
-- **Offline Sync Support**: Designed to work with mobile apps that collect data offline and sync later
-- **Intelligent Duplicate Detection**: Hash-based detection that warns about duplicate nutritional data without blocking submissions
+- **Single Request Upload**: Unified endpoint for uploading both images and metadata in one API call
+- **Sync Endpoint**: Dedicated `/sync-complete` endpoint for mobile offline sync with `is_synced` flag
+- **AWS S3 Storage**: Cloud-based image storage with automatic IAM role support for EC2
+- **Intelligent Duplicate Detection**: Hash-based detection with `is_duplicate` flag and duplicate tracking
 - **Comprehensive Validation**: Validates nutritional metadata, image format, size, and content
 - **Status Tracking**: Track upload status (WAITING_IMAGE_2, COMPLETE) for each record
-- **Bulk Download**: Download all nutrition records with metadata in CSV/JSON format along with images in a single ZIP file
-- **Record Management**: Create, retrieve, and delete nutrition records
+- **Bulk Download**: Download all nutrition records with metadata in CSV/JSON format along with images from S3 in a single ZIP file
+- **Record Management**: Create, retrieve, and delete nutrition records with automatic S3 cleanup
 
 ### Data Collection
 - **Nutritional Metadata**: Timestamp, age, gender, height, weight, MUAC, oedema status, nutrition status
-- **Image Storage**: Stores two images per child with organized folder structure
-- **Unique Record IDs**: 6-character unique identifiers for each nutrition record
+- **Cloud Image Storage**: Stores two images per child in AWS S3 with organized folder structure
+- **Unique Record IDs**: 6-character UUID-based identifiers for each nutrition record
 - **Timestamps**: Automatic creation and update timestamps for audit trails
+- **Duplicate Tracking**: Records store `is_duplicate` flag and `duplicate_of_ids` for data quality monitoring
 
 ### Security & Validation
 - **API Key Authentication**: All endpoints protected with `poshan-drishti-API-Key` header
@@ -39,12 +41,14 @@ Poshan Drishti is a Flask-based REST API for managing child nutrition records wi
 - **Hash-based Detection**: Uses SHA-256 hash of nutritional metadata (not images) to detect duplicates
 - **Warning System**: Returns `SUCCESS_WITH_WARNING` status when duplicate data is detected
 - **Non-blocking**: Always creates the record, even if duplicate data exists
-- **Detailed Information**: Shows which existing records have similar data
+- **Detailed Information**: Shows which existing records have similar data via `duplicate_record_ids`
+- **Database Tracking**: Stores `is_duplicate` boolean and `duplicate_of_ids` in database for reporting
 - **Performance Optimized**: Only hashes metadata, not images
 
-### Database
+### Cloud Infrastructure
 - **MySQL Backend**: Robust relational database with SQLAlchemy ORM
-- **File System Storage**: Images stored in organized folder structure
+- **AWS S3 Storage**: Scalable cloud storage for images with automatic IAM role support
+- **IAM Role Support**: Automatic credential detection for EC2 instances
 - **Transaction Safety**: Database transactions with rollback on errors
 - **Indexing**: Optimized queries with indexes on upload_status and metadata_fingerprint
 
@@ -106,16 +110,27 @@ pip install -r requirements.txt
 
 Create a `.env` file:
 ```env
-MYSQL_HOST=localhost:3306
-MYSQL_USER=poshan_user
-MYSQL_PASSWORD=your_secure_password
-MYSQL_DATABASE=poshan_drishti_db
-SECRET_KEY=generate-a-strong-secret-key-here
-API_KEY=your-api-key-here
+# Database Configuration
+DB_HOST=localhost
+DB_USER=poshan_user
+DB_PASS=your_secure_password
+DB_NAME=poshan_drishti_db
+
+# API Configuration
+POSHAN_DRISHTI_API_KEY=your-api-key-here
 FLASK_DEBUG=False
 PORT=5000
-UPLOAD_FOLDER=uploads
+
+# AWS S3 Configuration
+AWS_REGION=ap-south-1
+S3_BUCKET=your-bucket-name
+
+# AWS Credentials (Optional - use IAM role on EC2)
+AWS_ACCESS_KEY_ID=your-access-key-id
+AWS_SECRET_ACCESS_KEY=your-secret-access-key
 ```
+
+**Note**: On EC2 instances with IAM roles, you can omit `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
 5. **Create MySQL database**
 ```sql
@@ -153,11 +168,12 @@ python test_duplicate_warning.py
 ## API Endpoints
 
 ### Authentication
-All endpoints (except `/health`) require the `poshan-drishti-API-Key` header.
+All endpoints (except `/health` and `/`) require the `poshan-drishti-API-Key` header.
 
 ### 1. Health Check
 ```bash
 GET /health
+GET /
 ```
 
 **Response:**
@@ -169,12 +185,12 @@ GET /health
 }
 ```
 
-### 2. Create Nutrition Record with Image1
+### 2. Create Complete Nutrition Record (Recommended)
 
-Upload nutritional data and first image (without ruler).
+Upload nutritional data and both images in a single API call.
 
 ```bash
-POST /api/v1/records/create
+POST /api/v1/records/create-complete
 ```
 
 **Headers:**
@@ -183,6 +199,7 @@ POST /api/v1/records/create
 **Form Data:**
 - `metadata` (JSON string): Nutritional data
 - `photo_without_ruler_image1` (file): Image without ruler
+- `photo_with_ruler_image2` (file): Image with ruler
 
 **Metadata Schema:**
 ```json
@@ -200,10 +217,11 @@ POST /api/v1/records/create
 
 **Example (cURL):**
 ```bash
-curl -X POST http://localhost:5000/api/v1/records/create \
+curl -X POST http://localhost:5000/api/v1/records/create-complete \
   -H "poshan-drishti-API-Key: your-api-key" \
   -F 'metadata={"timestamp":"2026-02-17T14:32:10Z","age_month":26,"gender":"Male","height_cm":86.4,"weight_kg":10.2,"muac_mm":113,"oedema_checked_binary":false,"nutrition_status":"SAM"}' \
-  -F "photo_without_ruler_image1=@image1.jpg"
+  -F "photo_without_ruler_image1=@image1.jpg" \
+  -F "photo_with_ruler_image2=@image2.jpg"
 ```
 
 **Success Response (201) - Unique Data:**
@@ -212,9 +230,10 @@ curl -X POST http://localhost:5000/api/v1/records/create \
   "status": "SUCCESS",
   "status_code": "201",
   "record_id": "8fd3a2",
-  "upload_status": "WAITING_IMAGE_2",
+  "upload_status": "COMPLETE",
   "image1_uploaded": true,
-  "image2_uploaded": false
+  "image2_uploaded": true,
+  "is_duplicate": false
 }
 ```
 
@@ -224,58 +243,65 @@ curl -X POST http://localhost:5000/api/v1/records/create \
   "status": "SUCCESS_WITH_WARNING",
   "status_code": "201",
   "record_id": "9ae4b1",
-  "upload_status": "WAITING_IMAGE_2",
+  "upload_status": "COMPLETE",
   "image1_uploaded": true,
-  "image2_uploaded": false,
-  "warning": "Duplicate nutritional data detected",
+  "image2_uploaded": true,
+  "is_duplicate": true,
   "message": "Record created successfully, but similar data already exists in records: 8fd3a2",
   "duplicate_record_ids": ["8fd3a2"]
 }
 ```
 
-### 3. Upload Image2 (with ruler)
+**Benefits:**
+- ✅ Single API call for complete record creation
+- ✅ Atomic operation - both images stored together in S3
+- ✅ Reduced network round trips
+- ✅ Simpler client code
+- ✅ Same validation and duplicate detection
 
-Upload second image to an existing record.
+### 3. Sync Complete Nutrition Record (Mobile Offline Sync)
+
+Dedicated endpoint for mobile apps with offline sync support. Returns `is_synced` flag.
 
 ```bash
-POST /api/v1/records/upload-image2
+POST /api/v1/records/sync-complete
 ```
 
 **Headers:**
 - `poshan-drishti-API-Key`: Your API key
 
 **Form Data:**
-- `metadata` (JSON string): `{"record_id": "8fd3a2"}`
-- `photo_with_ruler_image2` (file): Image with ruler
+- Same as `/create-complete` endpoint
 
-**Example (cURL):**
-```bash
-curl -X POST http://localhost:5000/api/v1/records/upload-image2 \
-  -H "poshan-drishti-API-Key: your-api-key" \
-  -F 'metadata={"record_id":"8fd3a2"}' \
-  -F "photo_with_ruler_image2=@image2.jpg"
-```
-
-**Success Response (200):**
+**Success Response (201):**
 ```json
 {
   "status": "SUCCESS",
-  "status_code": "200",
+  "status_code": "201",
   "record_id": "8fd3a2",
   "upload_status": "COMPLETE",
   "image1_uploaded": true,
-  "image2_uploaded": true
+  "image2_uploaded": true,
+  "is_duplicate": false,
+  "is_synced": true
 }
 ```
 
-**Already Uploaded Response (200):**
+**Error Response (400):**
 ```json
 {
-  "status": "ALREADY_UPLOADED",
-  "record_id": "8fd3a2",
-  "upload_status": "COMPLETE"
+  "error": "VALIDATION_ERROR",
+  "status_code": "400",
+  "message": "Invalid metadata fields",
+  "is_synced": false
 }
 ```
+
+**Key Differences from `/create-complete`:**
+- ✅ Returns `is_synced: true` on success
+- ✅ Returns `is_synced: false` on any error
+- ✅ Designed specifically for mobile offline sync workflows
+- ✅ 5-minute timeout support (configure in Gunicorn/nginx)
 
 ### 4. Get Record Status
 
@@ -312,7 +338,7 @@ curl -X GET http://localhost:5000/api/v1/records/status/8fd3a2 \
 
 ### 5. Download All Nutrition Records
 
-Download all records with metadata and images in a single ZIP file.
+Download all records with metadata and images from S3 in a single ZIP file.
 
 ```bash
 GET /api/v1/records/download/all
@@ -327,7 +353,7 @@ curl -X GET http://localhost:5000/api/v1/records/download/all \
 
 **ZIP Contents:**
 ```
-all_nutrition_records.zip
+all_nutrition_records_20260309_143045.zip
 ├── nutrition_records_metadata.csv
 ├── nutrition_records_metadata.json
 ├── 8fd3a2/
@@ -341,13 +367,15 @@ all_nutrition_records.zip
 
 **CSV Format:**
 ```csv
-record_id,timestamp,age_month,gender,height_cm,weight_kg,muac_mm,oedema_checked_binary,nutrition_status,upload_status,image1_uploaded,image2_uploaded,created_at,updated_at
-8fd3a2,2026-02-17T14:32:10Z,26,Male,86.4,10.2,113,False,SAM,COMPLETE,True,True,2026-02-17 14:35:20,2026-02-17 14:40:15
+record_id,timestamp,age_month,gender,height_cm,weight_kg,muac_mm,oedema_checked_binary,nutrition_status,upload_status,image1_uploaded,image2_uploaded,is_duplicate,duplicate_of_ids,created_at,updated_at
+8fd3a2,2026-02-17T14:32:10Z,26,Male,86.4,10.2,113,False,SAM,COMPLETE,True,True,False,,2026-02-17 14:35:20,2026-02-17 14:40:15
 ```
+
+**Note**: Images are downloaded from S3 in real-time during ZIP creation.
 
 ### 6. Delete Nutrition Record
 
-Delete a nutrition record and its associated images.
+Delete a nutrition record and its associated images from database and S3.
 
 ```bash
 DELETE /api/v1/records/delete/{record_id}
@@ -391,12 +419,28 @@ curl -X DELETE http://localhost:5000/api/v1/records/delete/8fd3a2 \
 | `oedema_checked_binary` | boolean | Yes | true/false | Oedema presence |
 | `nutrition_status` | string | Yes | Non-empty | e.g., "SAM", "MAM", "Normal" |
 
+## Response Fields
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `status` | string | SUCCESS or SUCCESS_WITH_WARNING |
+| `status_code` | string | HTTP status code as string |
+| `record_id` | string | 6-character unique identifier |
+| `upload_status` | string | WAITING_IMAGE_2 or COMPLETE |
+| `image1_uploaded` | boolean | Whether image1 is uploaded |
+| `image2_uploaded` | boolean | Whether image2 is uploaded |
+| `is_duplicate` | boolean | Whether duplicate data detected |
+| `is_synced` | boolean | Sync status (sync-complete endpoint only) |
+| `duplicate_record_ids` | array | List of existing record IDs with same data |
+| `message` | string | Detailed message about duplicate detection |
+
 ## Error Responses
 
 ### Validation Error (400)
 ```json
 {
   "error": "VALIDATION_ERROR",
+  "status_code": "400",
   "message": "Invalid metadata fields",
   "field_errors": {
     "age_month": "Must be a positive integer",
@@ -426,7 +470,8 @@ curl -X DELETE http://localhost:5000/api/v1/records/delete/8fd3a2 \
 ```json
 {
   "error": "STORAGE_ERROR",
-  "message": "Failed to store image: disk full"
+  "status_code": "500",
+  "message": "Failed to store image1: S3 upload failed"
 }
 ```
 
@@ -459,7 +504,11 @@ curl -X DELETE http://localhost:5000/api/v1/records/delete/8fd3a2 \
 - **Formats**: JPEG, PNG
 - **Max Size**: 16MB per image
 - **Validation**: Must be valid image data (verified with PIL)
-- **Naming**: 
+- **Storage**: AWS S3 with organized folder structure
+- **S3 Key Format**: 
+  - Image1: `nutrition_records/{record_id}/image1.jpg`
+  - Image2: `nutrition_records/{record_id}/image2.jpg`
+- **Download Naming**: 
   - Image1: `image1_without_ruler.jpg`
   - Image2: `image2_with_ruler.jpg`
 
@@ -500,6 +549,8 @@ The system uses SHA-256 hashing of nutritional metadata to detect duplicates:
 
 ## Python Client Example
 
+### Single Request Upload (Recommended)
+
 ```python
 import requests
 import json
@@ -508,7 +559,7 @@ API_URL = "http://localhost:5000"
 API_KEY = "your-api-key"
 headers = {"poshan-drishti-API-Key": API_KEY}
 
-# Step 1: Create record with Image1
+# Create complete record with both images in one call
 metadata = {
     "timestamp": "2026-02-17T14:32:10Z",
     "age_month": 26,
@@ -520,12 +571,59 @@ metadata = {
     "nutrition_status": "SAM"
 }
 
-with open('image1.jpg', 'rb') as img1:
+with open('image1.jpg', 'rb') as img1, open('image2.jpg', 'rb') as img2:
     files = {
         'metadata': (None, json.dumps(metadata), 'application/json'),
-        'photo_without_ruler_image1': ('image1.jpg', img1, 'image/jpeg')
+        'photo_without_ruler_image1': ('image1.jpg', img1, 'image/jpeg'),
+        'photo_with_ruler_image2': ('image2.jpg', img2, 'image/jpeg')
     }
-    response = requests.post(f"{API_URL}/api/v1/records/create", 
+    
+    # Use sync-complete endpoint for mobile apps
+    response = requests.post(f"{API_URL}/api/v1/records/sync-complete",
+                            headers=headers, files=files)
+    result = response.json()
+    
+    # Check sync status
+    if result.get('is_synced'):
+        print(f"✅ Record synced: {result['record_id']}")
+        
+        # Check for duplicate
+        if result.get('is_duplicate'):
+            print(f"⚠ Duplicate data detected")
+            print(f"Similar records: {result.get('duplicate_record_ids')}")
+    else:
+        print(f"❌ Sync failed: {result.get('message')}")
+```
+
+### Single Request Upload (New Method - Recommended)
+
+```python
+import requests
+import json
+
+API_URL = "http://localhost:5000"
+API_KEY = "your-api-key"
+headers = {"poshan-drishti-API-Key": API_KEY}
+
+# Create complete record with both images in one call
+metadata = {
+    "timestamp": "2026-02-17T14:32:10Z",
+    "age_month": 26,
+    "gender": "Male",
+    "height_cm": 86.4,
+    "weight_kg": 10.2,
+    "muac_mm": 113,
+    "oedema_checked_binary": False,
+    "nutrition_status": "SAM"
+}
+
+with open('image1.jpg', 'rb') as img1, open('image2.jpg', 'rb') as img2:
+    files = {
+        'metadata': (None, json.dumps(metadata), 'application/json'),
+        'photo_without_ruler_image1': ('image1.jpg', img1, 'image/jpeg'),
+        'photo_with_ruler_image2': ('image2.jpg', img2, 'image/jpeg')
+    }
+    response = requests.post(f"{API_URL}/api/v1/records/create-complete",
                             headers=headers, files=files)
     result = response.json()
     
@@ -535,27 +633,15 @@ with open('image1.jpg', 'rb') as img1:
         print(f"Duplicate records: {result.get('duplicate_record_ids')}")
     
     record_id = result['record_id']
-    print(f"Record created: {record_id}")
-
-# Step 2: Upload Image2
-with open('image2.jpg', 'rb') as img2:
-    files = {
-        'metadata': (None, json.dumps({"record_id": record_id}), 'application/json'),
-        'photo_with_ruler_image2': ('image2.jpg', img2, 'image/jpeg')
-    }
-    response = requests.post(f"{API_URL}/api/v1/records/upload-image2",
-                            headers=headers, files=files)
-    print(f"Upload complete: {response.json()}")
-
-# Step 3: Check status
-response = requests.get(f"{API_URL}/api/v1/records/status/{record_id}",
-                       headers=headers)
-print(f"Status: {response.json()}")
+    print(f"✅ Complete record created: {record_id}")
+    print(f"Upload status: {result['upload_status']}")  # Will be 'COMPLETE'
 ```
 
 ## Mobile App Integration Guide
 
 ### Offline-First Workflow
+
+**Option 1: Single Request Upload (Recommended for Better Reliability)**
 
 1. **Data Collection (Offline)**
    - Collect nutritional measurements
@@ -565,19 +651,27 @@ print(f"Status: {response.json()}")
 
 2. **Sync When Online**
    - Check internet connectivity
-   - Upload Image1 with metadata → Get `record_id`
-   - Check response status:
-     - If `SUCCESS_WITH_WARNING`: Log warning, show notification to user
-     - If `SUCCESS`: Continue normally
-   - Upload Image2 with `record_id`
-   - Verify status is `COMPLETE`
+   - Upload both images with metadata in one request to `/sync-complete` → Get `record_id`
+   - Check response:
+     - If `is_synced: true` and `is_duplicate: true`: Log warning, show notification to user
+     - If `is_synced: true` and `is_duplicate: false`: Continue normally
+     - If `is_synced: false`: Retry with exponential backoff
+   - Verify status is `COMPLETE` (will always be COMPLETE for this endpoint)
    - Mark as synced locally
+
+**Benefits of Single Request Upload:**
+- ✅ Fewer network requests (1 instead of 2)
+- ✅ Atomic operation - no partial uploads
+- ✅ Simpler error handling
+- ✅ Faster sync process
+- ✅ No need to track intermediate states
+- ✅ Clear `is_synced` flag for mobile apps
 
 3. **Error Handling**
    - Network timeout: Retry with exponential backoff
    - Validation error: Show error to user, fix data
-   - Already uploaded: Skip and mark as synced
-   - Duplicate warning: Log for review, continue sync
+   - Duplicate warning (`is_duplicate: true`): Log for review, continue sync
+   - Storage error: Retry or alert user
 
 ### Recommended Libraries
 
@@ -603,6 +697,10 @@ CREATE TABLE nutrition_records (
     record_id VARCHAR(36) PRIMARY KEY,
     metadata_fingerprint VARCHAR(64) NOT NULL,
     
+    -- Duplicate tracking
+    is_duplicate BOOLEAN NOT NULL DEFAULT FALSE,
+    duplicate_of_ids TEXT NULL,
+    
     -- Metadata fields
     timestamp VARCHAR(50) NOT NULL,
     age_month INT NOT NULL,
@@ -618,7 +716,7 @@ CREATE TABLE nutrition_records (
     image1_uploaded BOOLEAN NOT NULL DEFAULT TRUE,
     image2_uploaded BOOLEAN NOT NULL DEFAULT FALSE,
     
-    -- Image paths
+    -- S3 Image URLs
     image1_path VARCHAR(500) NOT NULL,
     image2_path VARCHAR(500) NULL,
     
@@ -638,23 +736,24 @@ CREATE TABLE nutrition_records (
 
 | Variable | Description | Default | Required |
 |----------|-------------|---------|----------|
-| `MYSQL_HOST` | MySQL server host:port | localhost:3306 | Yes |
-| `MYSQL_USER` | Database username | - | Yes |
-| `MYSQL_PASSWORD` | Database password | - | Yes |
-| `MYSQL_DATABASE` | Database name | - | Yes |
-| `SECRET_KEY` | Flask secret key | - | Yes |
-| `API_KEY` | API authentication key | - | Yes |
+| `DB_HOST` | MySQL server host | localhost | Yes |
+| `DB_USER` | Database username | - | Yes |
+| `DB_PASS` | Database password | - | Yes |
+| `DB_NAME` | Database name | - | Yes |
+| `POSHAN_DRISHTI_API_KEY` | API authentication key | - | Yes |
+| `AWS_REGION` | AWS region for S3 | ap-south-1 | Yes |
+| `S3_BUCKET` | S3 bucket name | - | Yes |
+| `AWS_ACCESS_KEY_ID` | AWS access key (optional on EC2) | - | No |
+| `AWS_SECRET_ACCESS_KEY` | AWS secret key (optional on EC2) | - | No |
 | `FLASK_DEBUG` | Debug mode | False | No |
 | `PORT` | Server port | 5000 | No |
-| `UPLOAD_FOLDER` | Image storage folder | uploads | No |
 
 ### Security Best Practices
 
 1. **Generate Strong Keys**
 ```python
 import secrets
-print(secrets.token_urlsafe(32))  # For SECRET_KEY
-print(secrets.token_urlsafe(24))  # For API_KEY
+print(secrets.token_urlsafe(32))  # For API_KEY
 ```
 
 2. **Use HTTPS in Production**
@@ -666,9 +765,16 @@ print(secrets.token_urlsafe(24))  # For API_KEY
    - Limit database user privileges
    - Enable MySQL SSL connections
 
-4. **File System**
-   - Set proper folder permissions (755 for folders, 644 for files)
-   - Regular backups of uploads folder
+4. **AWS S3 Security**
+   - Use IAM roles on EC2 (recommended)
+   - Restrict S3 bucket access with bucket policies
+   - Enable S3 encryption at rest
+   - Use VPC endpoints for private S3 access
+
+5. **API Security**
+   - Rotate API keys regularly
+   - Use environment variables, never hardcode
+   - Implement rate limiting
 
 ## Database Migration
 
@@ -689,16 +795,21 @@ python migrate_database.py
 ### Production Checklist
 
 - [ ] Set `FLASK_DEBUG=False`
-- [ ] Use strong `SECRET_KEY` and `API_KEY`
+- [ ] Use strong `POSHAN_DRISHTI_API_KEY`
 - [ ] Configure MySQL with SSL
 - [ ] Set up HTTPS with SSL certificate
+- [ ] Configure AWS S3 bucket with proper permissions
+- [ ] Set up IAM role for EC2 (recommended) or use AWS credentials
+- [ ] Configure S3 bucket encryption
 - [ ] Configure firewall rules
-- [ ] Set up automated backups
+- [ ] Set up automated database backups
+- [ ] Set up S3 lifecycle policies for cost optimization
 - [ ] Configure logging and monitoring
 - [ ] Use production WSGI server (Gunicorn/uWSGI)
 - [ ] Set up reverse proxy (nginx/Apache)
 - [ ] Configure rate limiting
 - [ ] Set up error tracking (Sentry)
+- [ ] Configure request timeout (5 minutes for sync endpoint)
 
 ### Docker Deployment
 
@@ -720,12 +831,12 @@ Solution: Check MySQL is running, credentials are correct, and database exists
 
 **2. Image Upload Fails**
 ```
-Solution: Check upload folder permissions, disk space, and image size < 16MB
+Solution: Check S3 bucket permissions, IAM role/credentials, and image size < 16MB
 ```
 
 **3. API Key Invalid**
 ```
-Solution: Verify header name is 'poshan-drishti-API-Key' and value matches .env
+Solution: Verify header name is 'poshan-drishti-API-Key' and value matches POSHAN_DRISHTI_API_KEY in .env
 ```
 
 **4. Record Not Found**
@@ -735,15 +846,15 @@ Solution: Verify record_id is correct (6 characters) and record exists
 
 **5. Duplicate Warning Not Showing**
 ```
-Solution: Check metadata_fingerprint column exists in database. Run migration if needed.
+Solution: Check metadata_fingerprint, is_duplicate, and duplicate_of_ids columns exist in database. Run migration if needed.
 ```
 
-**6. Column 'metadata_fingerprint' doesn't exist**
+**6. S3 Access Denied**
 ```
-Solution: Run database migration:
-mysql -u poshan_user -p poshan_drishti_db < add_metadata_fingerprint_column.sql
-OR
-python migrate_database.py
+Solution: 
+- On EC2: Verify IAM role has s3:PutObject, s3:GetObject, s3:DeleteObject permissions
+- Local: Check AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in .env
+- Verify S3_BUCKET name is correct
 ```
 
 ## Testing
@@ -774,11 +885,13 @@ python test_duplicate_warning.py
 ## Performance Considerations
 
 - **Database Indexing**: Indexes on `upload_status` and `metadata_fingerprint` for fast queries
-- **File Storage**: Images stored on file system, not in database
+- **Cloud Storage**: Images stored in AWS S3, not in database
 - **Connection Pooling**: SQLAlchemy manages database connections
 - **Image Validation**: PIL validates images efficiently
 - **Transaction Management**: Proper rollback on errors
 - **Hash Performance**: SHA-256 hashing is fast for metadata-only hashing
+- **S3 Optimization**: Direct S3 uploads with streaming for large files
+- **IAM Role**: Automatic credential refresh on EC2
 
 ## Logging
 
@@ -797,11 +910,12 @@ Logs are written to `app.log` and console.
 | Method | Endpoint | Description | Auth Required |
 |--------|----------|-------------|---------------|
 | GET | `/health` | Health check | No |
-| POST | `/api/v1/records/create` | Create record with Image1 | Yes |
-| POST | `/api/v1/records/upload-image2` | Upload Image2 to record | Yes |
+| GET | `/` | Health check (home) | No |
+| POST | `/api/v1/records/create-complete` | Create complete record with both images | Yes |
+| POST | `/api/v1/records/sync-complete` | Create complete record (mobile sync) | Yes |
 | GET | `/api/v1/records/status/{record_id}` | Get record upload status | Yes |
-| GET | `/api/v1/records/download/all` | Download all records as ZIP | Yes |
-| DELETE | `/api/v1/records/delete/{record_id}` | Delete nutrition record | Yes |
+| GET | `/api/v1/records/download/all` | Download all records as ZIP from S3 | Yes |
+| DELETE | `/api/v1/records/delete/{record_id}` | Delete nutrition record and S3 images | Yes |
 
 ## Support & Documentation
 
@@ -832,7 +946,30 @@ limitations under the License.
 
 ## Version
 
-Current Version: 2.1.0
+Current Version: 3.0.0
+
+### Changelog
+
+**v3.0.0** (2026-03-09)
+- Migrated to AWS S3 cloud storage for images
+- Added IAM role support for EC2 deployments
+- Added `/api/v1/records/sync-complete` endpoint with `is_synced` flag
+- Enhanced duplicate detection with `is_duplicate` and `duplicate_of_ids` database fields
+- Improved error responses with `status_code` field
+- Updated download endpoint to fetch images from S3
+- Updated delete endpoint to remove images from S3
+- Removed two-phase upload endpoints (create + upload-image2)
+- Simplified to single-request upload workflow
+
+**v2.2.0** (2026-03-04)
+- Added `/api/v1/records/create-complete` endpoint for single-request complete record creation
+- Improved mobile app integration with atomic upload option
+- Enhanced documentation with new endpoint examples
+
+**v2.1.0**
+- Added duplicate detection system with hash-based fingerprinting
+- Added bulk download functionality
+- Enhanced validation and error handling
 
 ## Contributors
 
