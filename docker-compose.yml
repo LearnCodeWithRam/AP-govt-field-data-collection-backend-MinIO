@@ -1,0 +1,143 @@
+services:
+  ap-govt-data-collection-mysql:
+    image: mysql:8.0
+    container_name: ap-govt-data-collection-mysql
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --innodb-buffer-pool-size=2G
+      - --max-connections=100
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME}
+      MYSQL_USER: ${DB_USER}
+      MYSQL_PASSWORD: ${DB_PASS}
+    volumes:
+      - ${MYSQL_DATA_DIR:-/srv/ap-govt-data-collection/data/mysql}:/var/lib/mysql
+      - ./create_nutrition_table.sql:/docker-entrypoint-initdb.d/01_create_nutrition_table.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - ap_govt_data_collection_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 3G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  ap-govt-data-collection-minio:
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+    container_name: ap-govt-data-collection-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - ${MINIO_DATA_DIR:-/srv/ap-govt-data-collection/data/minio}:/data
+    # Console bound strictly to localhost (access via SSH tunnel only)
+    # API (9000) is NOT published publicly; reachable only on ap_govt_data_collection_internal
+    ports:
+      - "127.0.0.1:9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - ap_govt_data_collection_internal
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 2G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  ap-govt-data-collection-minio-init:
+    image: minio/mc:RELEASE.2025-02-21T16-00-46Z
+    container_name: ap-govt-data-collection-minio-init
+    depends_on:
+      ap-govt-data-collection-minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      S3_BUCKET: ${S3_BUCKET}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+    volumes:
+      - ./deploy/minio/init.sh:/init.sh:ro
+    entrypoint: ["/bin/sh", "/init.sh"]
+    networks:
+      - ap_govt_data_collection_internal
+    restart: "no"
+
+  ap-govt-data-collection-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ap-govt-data-collection-api
+    restart: unless-stopped
+    depends_on:
+      ap-govt-data-collection-mysql:
+        condition: service_healthy
+      ap-govt-data-collection-minio:
+        condition: service_healthy
+      ap-govt-data-collection-minio-init:
+        condition: service_completed_successfully
+    environment:
+      DB_HOST: ap-govt-data-collection-mysql
+      DB_PORT: ${DB_PORT:-3306}
+      DB_NAME: ${DB_NAME}
+      DB_USER: ${DB_USER}
+      DB_PASS: ${DB_PASS}
+      AP_GOVT_DATA_COLLECTION_API_KEY: ${AP_GOVT_DATA_COLLECTION_API_KEY}
+      S3_ENDPOINT_URL: http://ap-govt-data-collection-minio:9000
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET}
+      S3_ADDRESSING_STYLE: path
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+      MAX_IMAGE_SIZE_MB: ${MAX_IMAGE_SIZE_MB:-16}
+      MAX_CONTENT_LENGTH_MB: ${MAX_CONTENT_LENGTH_MB:-35}
+      LOG_TO_FILE: "false"
+      FLASK_DEBUG: "False"
+    # Optional localhost bind for direct local smoke tests only
+    ports:
+      - "127.0.0.1:5000:5000"
+    networks:
+      - ap_govt_data_collection_internal
+      - proxy_net
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 1G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+networks:
+  ap_govt_data_collection_internal:
+    driver: bridge
+    internal: false
+  proxy_net:
+    external: true
+    name: ${PROXY_NETWORK_NAME:-production_poshan_network}

@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, send_file
+from flask import Flask, request, jsonify, send_file, Response, stream_with_context
 from flask_sqlalchemy import SQLAlchemy
 from flask_migrate import Migrate
 from flask_cors import CORS
@@ -12,54 +12,77 @@ import hashlib
 import uuid
 import json
 import zipfile
+try:
+    import zipstream
+    ZIPSTREAM_COMPRESSION = zipstream.ZIP_DEFLATED
+except ImportError:
+    zipstream = None
+    ZIPSTREAM_COMPRESSION = None
 from datetime import datetime
 import tempfile
 import shutil
 import boto3
 
 from dotenv import load_dotenv
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlparse
+from botocore.config import Config as BotoConfig
+from werkzeug.middleware.proxy_fix import ProxyFix
 load_dotenv()
 
 
 # Initialize Flask app
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 
 # Configuration
 class Config:
     DB_USER = os.getenv("DB_USER")
-    DB_PASS = quote_plus(os.getenv("DB_PASS"))
-    DB_HOST = os.getenv("DB_HOST")
+    DB_PASS = quote_plus(os.getenv("DB_PASS", ""))
+    DB_HOST = os.getenv("DB_HOST", "localhost")
+    DB_PORT = os.getenv("DB_PORT", "3306")
     DB_NAME = os.getenv("DB_NAME")
 
-    SQLALCHEMY_DATABASE_URI = f"mysql+pymysql://{DB_USER}:{DB_PASS}@{DB_HOST}:3306/{DB_NAME}"
+    SQLALCHEMY_DATABASE_URI = f"mysql+pymysql://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    SQLALCHEMY_ENGINE_OPTIONS = {
+        "pool_pre_ping": True,
+        "pool_recycle": 1800,
+    }
 
-    MAX_CONTENT_LENGTH = 16 * 1024 * 1024
+    MAX_IMAGE_SIZE = int(os.getenv("MAX_IMAGE_SIZE_MB", "16")) * 1024 * 1024
+    MAX_CONTENT_LENGTH = int(os.getenv("MAX_CONTENT_LENGTH_MB", "35")) * 1024 * 1024
 
-    API_KEY = os.getenv("POSHAN_DRISHTI_API_KEY")
+    API_KEY = os.getenv("AP_GOVT_DATA_COLLECTION_API_KEY")
 
-    AWS_REGION = os.getenv("AWS_REGION", "ap-south-1")
-    
-    app.config["S3_BUCKET"] = os.getenv("S3_BUCKET")
+    S3_ENDPOINT_URL = os.getenv("S3_ENDPOINT_URL") or None
+    S3_REGION = os.getenv("S3_REGION") or os.getenv("AWS_REGION", "ap-south-1")
+    S3_BUCKET = os.getenv("S3_BUCKET")
+    S3_ACCESS_KEY_ID = os.getenv("S3_ACCESS_KEY_ID") or os.getenv("AWS_ACCESS_KEY_ID")
+    S3_SECRET_ACCESS_KEY = os.getenv("S3_SECRET_ACCESS_KEY") or os.getenv("AWS_SECRET_ACCESS_KEY")
+    S3_ADDRESSING_STYLE = os.getenv(
+        "S3_ADDRESSING_STYLE",
+        "path" if S3_ENDPOINT_URL else "auto"
+    )
+    # Keep legacy alias for compatibility
+    AWS_REGION = S3_REGION
 
-    # S3 client (supports IAM role if keys absent)
-    if os.getenv("AWS_ACCESS_KEY_ID"):
-        # Local development
-        app.config["s3"] = boto3.client(
-            "s3",
-            region_name=AWS_REGION,
-            aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
-            aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY")
-        )
-    else:
-        # EC2 IAM Role
-        app.config["s3"] = boto3.client(
-            "s3",
-            region_name=AWS_REGION
-        )
-   
 app.config.from_object(Config)
+
+# S3 / MinIO client (supports MinIO endpoint, static keys, or EC2 IAM role)
+_s3_client_kwargs = {
+    "region_name": app.config["S3_REGION"],
+    "config": BotoConfig(
+        signature_version="s3v4",
+        s3={"addressing_style": app.config["S3_ADDRESSING_STYLE"]},
+    ),
+}
+if app.config["S3_ENDPOINT_URL"]:
+    _s3_client_kwargs["endpoint_url"] = app.config["S3_ENDPOINT_URL"]
+if app.config["S3_ACCESS_KEY_ID"] and app.config["S3_SECRET_ACCESS_KEY"]:
+    _s3_client_kwargs["aws_access_key_id"] = app.config["S3_ACCESS_KEY_ID"]
+    _s3_client_kwargs["aws_secret_access_key"] = app.config["S3_SECRET_ACCESS_KEY"]
+
+app.config["s3"] = boto3.client("s3", **_s3_client_kwargs)
 
 
 
@@ -68,14 +91,15 @@ db = SQLAlchemy(app)
 migrate = Migrate(app, db)
 CORS(app)
 
-# Configure logging
+# Configure logging (stdout always; file optional for local non-Docker runs)
+_log_handlers = [logging.StreamHandler()]
+if os.getenv("LOG_TO_FILE", "true").lower() == "true":
+    _log_handlers.insert(0, logging.FileHandler("app.log"))
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s %(levelname)s %(name)s %(message)s',
-    handlers=[
-        logging.FileHandler('app.log'),
-        logging.StreamHandler()
-    ]
+    handlers=_log_handlers
 )
 logger = logging.getLogger(__name__)
 
@@ -134,7 +158,7 @@ class NutritionRecord(db.Model):
 def require_api_key(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        api_key = request.headers.get('poshan-drishti-API-Key')
+        api_key = request.headers.get('ap-govt-data-collection-API-Key')
         if not api_key or api_key != app.config['API_KEY']:
             return jsonify({'error': 'Invalid or missing API key'}), 401
         return f(*args, **kwargs)
@@ -216,8 +240,9 @@ class ValidationService:
         if not file_data or len(file_data) == 0:
             return False, 'Image file is empty'
         
-        if len(file_data) > app.config['MAX_CONTENT_LENGTH']:
-            return False, 'Image file too large (max 16MB)'
+        if len(file_data) > app.config['MAX_IMAGE_SIZE']:
+            max_mb = app.config['MAX_IMAGE_SIZE'] // (1024 * 1024)
+            return False, f'Image file too large (max {max_mb}MB)'
         
         try:
             image = Image.open(io.BytesIO(file_data))
@@ -252,7 +277,7 @@ class IdempotencyService:
 
 
 class StorageService:
-    """Handles S3 image storage"""
+    """Handles S3-compatible object storage (MinIO / AWS S3)"""
 
     @staticmethod
     def upload_to_s3(file_bytes, key):
@@ -263,13 +288,10 @@ class StorageService:
                 Body=file_bytes,
                 ContentType="image/jpeg"
             )
-
-            url = f"https://{app.config['S3_BUCKET']}.s3.{app.config['AWS_REGION']}.amazonaws.com/{key}"
-
-            return True, url
+            return True, key
 
         except Exception as e:
-            logger.error(f"S3 upload failed: {e}")
+            logger.error(f"S3/MinIO upload failed: {e}")
             return False, str(e)
 
     @staticmethod
@@ -287,11 +309,21 @@ class StorageService:
         return StorageService.upload_to_s3(image_data, key)
 
     @staticmethod
-    def extract_key_from_url(url):
-        """Convert full S3 URL to key"""
+    def extract_key_from_url(path_or_url):
+        """Return object key from either a stored relative key or S3/MinIO URL"""
+        if not path_or_url:
+            return None
+
+        if not path_or_url.startswith(("http://", "https://")):
+            return path_or_url.lstrip("/")
+
         try:
-            prefix = f"https://{app.config['S3_BUCKET']}.s3.{app.config['AWS_REGION']}.amazonaws.com/"
-            return url.replace(prefix, "")
+            parsed = urlparse(path_or_url)
+            key = parsed.path.lstrip("/")
+            bucket = app.config.get("S3_BUCKET")
+            if bucket and key.startswith(f"{bucket}/"):
+                key = key[len(bucket) + 1:]
+            return key or None
         except Exception:
             return None
 
@@ -312,7 +344,7 @@ class StorageService:
             return True
 
         except Exception as e:
-            logger.error(f"S3 delete failed: {e}")
+            logger.error(f"S3/MinIO delete failed: {e}")
             return False
 
 
@@ -710,7 +742,8 @@ class RecordService:
 
 @app.errorhandler(413)
 def file_too_large(error):
-    return jsonify({'error': 'File too large. Maximum size is 16MB'}), 413
+    max_mb = app.config['MAX_CONTENT_LENGTH'] // (1024 * 1024)
+    return jsonify({'error': f'Request payload too large. Maximum size is {max_mb}MB'}), 413
 
 @app.errorhandler(400)
 def bad_request(error):
@@ -729,21 +762,28 @@ def internal_error(error):
 
 @app.route('/health', methods=['GET'])
 def health_check():
-    """Health check endpoint"""
+    """Health check endpoint (database + object storage)"""
+    db_status = 'disconnected'
+    storage_status = 'disconnected'
     try:
         db.session.execute(db.text('SELECT 1'))
-        return jsonify({
-            'status': 'healthy',
-            'timestamp': datetime.utcnow().isoformat(),
-            'database': 'connected'
-        }), 200
+        db_status = 'connected'
     except Exception as e:
-        logger.error(f"Health check failed: {e}")
-        return jsonify({
-            'status': 'unhealthy',
-            'timestamp': datetime.utcnow().isoformat(),
-            'database': 'disconnected'
-        }), 503
+        logger.error(f"Health check DB failed: {e}")
+
+    try:
+        app.config["s3"].head_bucket(Bucket=app.config["S3_BUCKET"])
+        storage_status = 'connected'
+    except Exception as e:
+        logger.error(f"Health check storage failed: {e}")
+
+    healthy = db_status == 'connected' and storage_status == 'connected'
+    return jsonify({
+        'status': 'healthy' if healthy else 'unhealthy',
+        'timestamp': datetime.utcnow().isoformat(),
+        'database': db_status,
+        'storage': storage_status
+    }), 200 if healthy else 503
 
 @app.route('/', methods=['GET'])
 def health_check_home():
@@ -947,123 +987,101 @@ def delete_nutrition_record(record_id):
 @app.route('/api/v1/records/download/all', methods=['GET'])
 @require_api_key
 def download_all_nutrition_records():
-    """Download all nutrition records with metadata and images in a single ZIP"""
-    try:
-        temp_dir = tempfile.mkdtemp()
-        main_zip_path = os.path.join(temp_dir, 'all_nutrition_records.zip')
+    """
+    Stream all nutrition records with metadata and images as a ZIP.
+    Uses zipstream to avoid buffering the entire response in memory,
+    which fixes the 'Maximum response size reached' error for large datasets.
+    """
+    records = NutritionRecord.query.all()
 
-        records = NutritionRecord.query.all()
+    if not records:
+        return jsonify({'error': 'No nutrition records found'}), 404
 
-        if not records:
-            return jsonify({'error': 'No nutrition records found'}), 404
+    s3 = app.config["s3"]
+    bucket = app.config["S3_BUCKET"]
 
-        s3 = app.config["s3"]
-        bucket = app.config["S3_BUCKET"]
+    def generate_zip():
+        zf = zipstream.ZipFile(mode='w', compression=ZIPSTREAM_COMPRESSION, allowZip64=True)
 
-        with zipfile.ZipFile(main_zip_path, 'w', zipfile.ZIP_DEFLATED) as main_zip:
+        # ===============================
+        # BUILD METADATA (CSV + JSON)
+        # ===============================
+        csv_lines = ["record_id,timestamp,age_month,gender,height_cm,weight_kg,muac_mm,"
+                     "oedema_checked_binary,nutrition_status,upload_status,image1_uploaded,"
+                     "image2_uploaded,is_duplicate,duplicate_of_ids,created_at,updated_at\n"]
+        json_data = []
 
-            # ===============================
-            # CREATE METADATA CSV
-            # ===============================
-            csv_content = "record_id,timestamp,age_month,gender,height_cm,weight_kg,muac_mm,oedema_checked_binary,nutrition_status,upload_status,image1_uploaded,image2_uploaded,is_duplicate,duplicate_of_ids,created_at,updated_at\n"
-
-            for record in records:
-
-                csv_content += f"{record.record_id},{record.timestamp},{record.age_month},{record.gender},{record.height_cm},{record.weight_kg},{record.muac_mm},{record.oedema_checked_binary},{record.nutrition_status},{record.upload_status},{record.image1_uploaded},{record.image2_uploaded},{record.is_duplicate},{record.duplicate_of_ids or ''},{record.created_at},{record.updated_at}\n"
-
-                # ===============================
-                # DOWNLOAD IMAGE1 FROM S3
-                # ===============================
-                if record.image1_uploaded and record.image1_path:
-
-                    try:
-                        key = record.image1_path.split(f"{bucket}.s3.")[1].split(".amazonaws.com/")[1]
-
-                        response = s3.get_object(
-                            Bucket=bucket,
-                            Key=key
-                        )
-
-                        image_bytes = response["Body"].read()
-
-                        zip_path = f"{record.record_id}/image1_without_ruler.jpg"
-
-                        main_zip.writestr(zip_path, image_bytes)
-
-                    except Exception as e:
-                        logger.warning(f"Failed to fetch image1 for {record.record_id}: {e}")
-
-                # ===============================
-                # DOWNLOAD IMAGE2 FROM S3
-                # ===============================
-                if record.image2_uploaded and record.image2_path:
-
-                    try:
-                        key = record.image2_path.split(f"{bucket}.s3.")[1].split(".amazonaws.com/")[1]
-
-                        response = s3.get_object(
-                            Bucket=bucket,
-                            Key=key
-                        )
-
-                        image_bytes = response["Body"].read()
-
-                        zip_path = f"{record.record_id}/image2_with_ruler.jpg"
-
-                        main_zip.writestr(zip_path, image_bytes)
-
-                    except Exception as e:
-                        logger.warning(f"Failed to fetch image2 for {record.record_id}: {e}")
-
-            main_zip.writestr('nutrition_records_metadata.csv', csv_content)
-
-            # ===============================
-            # CREATE JSON METADATA
-            # ===============================
-            json_data = []
-
-            for record in records:
-                json_data.append({
-                    'record_id': record.record_id,
-                    'timestamp': record.timestamp,
-                    'age_month': record.age_month,
-                    'gender': record.gender,
-                    'height_cm': record.height_cm,
-                    'weight_kg': record.weight_kg,
-                    'muac_mm': record.muac_mm,
-                    'oedema_checked_binary': record.oedema_checked_binary,
-                    'nutrition_status': record.nutrition_status,
-                    'upload_status': record.upload_status,
-                    'image1_uploaded': record.image1_uploaded,
-                    'image2_uploaded': record.image2_uploaded,
-                    'is_duplicate': record.is_duplicate,
-                    'duplicate_of_ids': record.duplicate_of_ids,
-                    'image1_path': f"{record.record_id}/image1_without_ruler.jpg" if record.image1_uploaded else None,
-                    'image2_path': f"{record.record_id}/image2_with_ruler.jpg" if record.image2_uploaded else None,
-                    'created_at': record.created_at.isoformat() if record.created_at else None,
-                    'updated_at': record.updated_at.isoformat() if record.updated_at else None
-                })
-
-            main_zip.writestr(
-                'nutrition_records_metadata.json',
-                json.dumps(json_data, indent=2)
+        for record in records:
+            csv_lines.append(
+                f"{record.record_id},{record.timestamp},{record.age_month},{record.gender},"
+                f"{record.height_cm},{record.weight_kg},{record.muac_mm},"
+                f"{record.oedema_checked_binary},{record.nutrition_status},{record.upload_status},"
+                f"{record.image1_uploaded},{record.image2_uploaded},{record.is_duplicate},"
+                f"{record.duplicate_of_ids or ''},{record.created_at},{record.updated_at}\n"
             )
+            json_data.append({
+                'record_id': record.record_id,
+                'timestamp': record.timestamp,
+                'age_month': record.age_month,
+                'gender': record.gender,
+                'height_cm': record.height_cm,
+                'weight_kg': record.weight_kg,
+                'muac_mm': record.muac_mm,
+                'oedema_checked_binary': record.oedema_checked_binary,
+                'nutrition_status': record.nutrition_status,
+                'upload_status': record.upload_status,
+                'image1_uploaded': record.image1_uploaded,
+                'image2_uploaded': record.image2_uploaded,
+                'is_duplicate': record.is_duplicate,
+                'duplicate_of_ids': record.duplicate_of_ids,
+                'image1_path': f"{record.record_id}/image1_without_ruler.jpg" if record.image1_uploaded else None,
+                'image2_path': f"{record.record_id}/image2_with_ruler.jpg" if record.image2_uploaded else None,
+                'created_at': record.created_at.isoformat() if record.created_at else None,
+                'updated_at': record.updated_at.isoformat() if record.updated_at else None,
+            })
 
-        return send_file(
-            main_zip_path,
-            as_attachment=True,
-            download_name=f"all_nutrition_records_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip",
-            mimetype='application/zip'
-        )
+            # ===============================
+            # STREAM IMAGE1 FROM S3
+            # ===============================
+            if record.image1_uploaded and record.image1_path:
+                try:
+                    key = StorageService.extract_key_from_url(record.image1_path)
+                    if not key:
+                        raise ValueError(f"Could not parse S3 key from: {record.image1_path}")
+                    s3_response = s3.get_object(Bucket=bucket, Key=key)
+                    image_bytes = s3_response["Body"].read()
+                    zf.writestr(f"{record.record_id}/image1_without_ruler.jpg", image_bytes)
+                except Exception as e:
+                    logger.warning(f"Failed to fetch image1 for {record.record_id}: {e}")
 
-    except Exception as e:
+            # ===============================
+            # STREAM IMAGE2 FROM S3
+            # ===============================
+            if record.image2_uploaded and record.image2_path:
+                try:
+                    key = StorageService.extract_key_from_url(record.image2_path)
+                    if not key:
+                        raise ValueError(f"Could not parse S3 key from: {record.image2_path}")
+                    s3_response = s3.get_object(Bucket=bucket, Key=key)
+                    image_bytes = s3_response["Body"].read()
+                    zf.writestr(f"{record.record_id}/image2_with_ruler.jpg", image_bytes)
+                except Exception as e:
+                    logger.warning(f"Failed to fetch image2 for {record.record_id}: {e}")
 
-        logger.error(f"Download all nutrition records error: {e}")
+        # Add metadata files — encode to bytes, zipstream requires bytes not str
+        zf.writestr('nutrition_records_metadata.csv', ''.join(csv_lines).encode('utf-8'))
+        zf.writestr('nutrition_records_metadata.json', json.dumps(json_data, indent=2).encode('utf-8'))
 
-        if 'temp_dir' in locals() and os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir, ignore_errors=True)
+        # Yield ZIP chunks to the HTTP response
+        yield from zf
 
-        return jsonify({'error': 'Failed to create download'}), 500
+    filename = f"all_nutrition_records_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+    headers = {
+        'Content-Disposition': f'attachment; filename={filename}',
+        'Content-Type': 'application/zip',
+        'X-Accel-Buffering': 'no',   # disable Nginx buffering if behind Nginx proxy
+    }
+    return Response(stream_with_context(generate_zip()), headers=headers, status=200)
 
 # ============================================================================
 # DATABASE INITIALIZATION

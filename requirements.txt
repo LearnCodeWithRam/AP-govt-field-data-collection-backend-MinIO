@@ -7,5 +7,6 @@ cryptography
 Pillow
 python-dotenv
 gunicorn
-pymysql
 requests
+zipstream-new
+boto3
