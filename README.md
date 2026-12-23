@@ -1,8 +1,11 @@
-# Poshan Drishti - Child Nutrition Record Management API
+# AP Govt Field Data Collection Backend (Poshan Drishti API)
 
 ## Overview
 
-Poshan Drishti is a Flask-based REST API for managing child nutrition records with cloud storage integration. Designed for offline-first mobile applications, it supports collecting nutritional data along with two images per child (without ruler and with ruler) for height estimation and malnutrition detection. Images are stored in AWS S3 with automatic IAM role support for EC2 deployments.
+Poshan Drishti is a Flask-based REST API for managing child nutrition records with S3-compatible object storage integration (self-hosted **MinIO + MySQL** on Docker/Hostinger VPS, or **AWS S3**). Designed for offline-first mobile applications, it supports collecting nutritional data along with two images per child (without ruler and with ruler) for height estimation and malnutrition detection.
+
+> **Production Hostinger VPS Deployment (MySQL + MinIO + Shared NGINX):**  
+> See the full step-by-step guide in [docs/HOSTINGER_VPS_DEPLOYMENT.md](docs/HOSTINGER_VPS_DEPLOYMENT.md).
 
 ## Key Features
 
@@ -24,7 +27,7 @@ Poshan Drishti is a Flask-based REST API for managing child nutrition records wi
 - **Duplicate Tracking**: Records store `is_duplicate` flag and `duplicate_of_ids` for data quality monitoring
 
 ### Security & Validation
-- **API Key Authentication**: All endpoints protected with `poshan-drishti-API-Key` header
+- **API Key Authentication**: All endpoints protected with `ap-govt-data-collection-API-Key` header (env var: `AP_GOVT_DATA_COLLECTION_API_KEY`)
 - **Image Validation**: 
   - File type validation (JPEG/PNG)
   - Size limit (16MB max)
@@ -917,8 +920,58 @@ Logs are written to `app.log` and console.
 | GET | `/api/v1/records/download/all` | Download all records as ZIP from S3 | Yes |
 | DELETE | `/api/v1/records/delete/{record_id}` | Delete nutrition record and S3 images | Yes |
 
+## Hostinger VPS Production Deployment (Docker + MySQL + MinIO)
+
+The backend runs alongside an existing `pediamorph-ai.tech` (`poshan_nginx`) stack on a single Hostinger KVM 4 VPS using isolated containers, persistent host bind mounts (`/srv/ap-govt-data-collection/data/{mysql,minio}`), `pgsty/minio` + `pgsty/mc`, and zero-downtime NGINX subpath routing under `/ap-govt-data-collection/`.
+
+### Quick Start Commands on VPS
+
+```bash
+# 1. Check headroom & existing NGINX Docker network name
+free -h && df -h / && docker stats --no-stream
+docker inspect poshan_nginx --format '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+
+# 2. Clone into isolated directory
+sudo mkdir -p /opt/ap-govt-data-collection
+cd /opt/ap-govt-data-collection
+git clone https://github.com/LearnCodeWithRam/AP-govt-field-data-collection-backend-MinIO.git
+cd AP-govt-field-data-collection-backend-MinIO
+
+# 3. Create persistent storage folders (outside repo) & mark scripts executable
+sudo mkdir -p /srv/ap-govt-data-collection/data/mysql /srv/ap-govt-data-collection/data/minio
+chmod +x deploy/minio/init.sh deploy/backup/backup.sh
+
+# 4. Generate 5 secrets, create .env (from .env.example), and lock permissions
+for i in 1 2 3 4 5; do echo "SECRET_$i=$(python3 -c 'import secrets; print(secrets.token_hex(24))')"; done
+cp .env.example .env && nano .env
+chmod 600 .env
+
+# 5. Build, launch & smoke test
+docker compose up -d --build
+docker compose ps
+curl -i http://127.0.0.1:5000/health
+
+# 6. Backup existing nginx.conf, verify diff, test syntax & gracefully reload (zero downtime)
+NGINX_CONF=$(docker inspect poshan_nginx --format '{{range .Mounts}}{{if eq .Destination "/etc/nginx/nginx.conf"}}{{.Source}}{{end}}{{end}}')
+cp "$NGINX_CONF" "${NGINX_CONF}.bak_$(date +%Y%m%d_%H%M%S)"
+diff -u "$NGINX_CONF" deploy/nginx/nginx.conf
+cp deploy/nginx/nginx.conf "$NGINX_CONF"
+docker exec poshan_nginx nginx -t
+docker exec poshan_nginx nginx -s reload
+
+# 7. Verify both apps over HTTPS
+curl -i https://pediamorph-ai.tech/health
+curl -i https://pediamorph-ai.tech/ap-govt-data-collection/health
+
+# 8. Schedule nightly backup cron
+(crontab -l 2>/dev/null; echo "0 2 * * * /opt/ap-govt-data-collection/AP-govt-field-data-collection-backend-MinIO/deploy/backup/backup.sh >> /var/log/ap-govt-backup.log 2>&1") | crontab -
+```
+
+For full details (production `.env` template, local Windows Docker testing, dynamic disk vs. RAM limits, rollback, MinIO SSH tunnel, backups, and security checklist), see **[docs/HOSTINGER_VPS_DEPLOYMENT.md](docs/HOSTINGER_VPS_DEPLOYMENT.md)**.
+
 ## Support & Documentation
 
+- **Hostinger VPS Deployment Guide**: [docs/HOSTINGER_VPS_DEPLOYMENT.md](docs/HOSTINGER_VPS_DEPLOYMENT.md)
 - **Setup Guide**: `SETUP_GUIDE.md`
 - **API Guide**: `NUTRITION_API_GUIDE.md`
 - **API Key Setup**: `API_KEY_SETUP.md`
@@ -946,9 +999,18 @@ limitations under the License.
 
 ## Version
 
-Current Version: 3.0.0
+Current Version: 3.1.0
 
 ### Changelog
+
+**v3.1.0** (2026-12-23)
+- Migrated backend to self-hosted **MySQL 8.0 + MinIO** S3-compatible storage on Hostinger KVM 4 VPS
+- Updated `boto3` client in `app.py` to support `S3_ENDPOINT_URL`, `s3v4`, `path` addressing, and portable relative object keys
+- Added `ProxyFix`, configurable `DB_PORT`, `SQLALCHEMY_ENGINE_OPTIONS` (`pool_pre_ping`/`pool_recycle`), `MAX_IMAGE_SIZE_MB`/`MAX_CONTENT_LENGTH_MB`, optional stdout-only logging (`LOG_TO_FILE`), and storage check in `/health`
+- Added `boto3` to `requirements.txt` and removed duplicate `pymysql`
+- Renamed services, routes, data dirs, API key env var (`AP_GOVT_DATA_COLLECTION_API_KEY`), and header (`ap-govt-data-collection-API-Key`) to `ap-govt-data-collection`
+- Switched to `pgsty/minio:latest` and `pgsty/mc:latest` (official `minio/*` images removed from Docker Hub)
+- Added persistent host bind mounts (`/srv/ap-govt-data-collection/data/{mysql,minio}`), `Dockerfile`, `docker-compose.yml`, `deploy/minio/init.sh`, `deploy/nginx/nginx.conf`, `deploy/backup/backup.sh`, and [docs/HOSTINGER_VPS_DEPLOYMENT.md](docs/HOSTINGER_VPS_DEPLOYMENT.md)
 
 **v3.0.0** (2026-03-09)
 - Migrated to AWS S3 cloud storage for images
