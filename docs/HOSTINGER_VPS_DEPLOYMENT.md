@@ -119,7 +119,8 @@ AP_GOVT_DATA_COLLECTION_API_KEY=<SECRET_3>
 FLASK_DEBUG=False
 PORT=5000
 MAX_IMAGE_SIZE_MB=16
-MAX_CONTENT_LENGTH_MB=35
+MAX_CONTENT_LENGTH_MB=85
+MAX_IMAGES_PER_RECORD=5
 LOG_TO_FILE=false
 
 # --- MinIO (S3-compatible object storage) ---
@@ -218,19 +219,55 @@ Both should return `HTTP/2 200`.
 
 ---
 
-## 4. Production API Endpoints
+## 4. Production API Endpoints (Up to 5 Images per Record)
 
 - **Base URL:** `https://pediamorph-ai.tech/ap-govt-data-collection`
 - **Auth Header:** `ap-govt-data-collection-API-Key: <AP_GOVT_DATA_COLLECTION_API_KEY>`
+- **Accepted image fields (1–5 images per request, configurable via `MAX_IMAGES_PER_RECORD`):**
+  `photo_without_ruler_image1`, `photo_without_ruler_image2`, `photo_without_ruler_image3`,
+  `photo_with_ruler_image1`, `photo_with_ruler_image2`, `photo_with_ruler_image3`
+- **Limits:** **16 MB** per image, **85 MB** total request (`client_max_body_size 85M` in NGINX).
+- **Metadata compatibility:** Accepts `oedema_checked_binary` as boolean (`true`/`false`), int (`0`/`1`), or string (`"0"`/`"1"`/`"true"`/`"false"`), numeric strings for `height_cm`/`weight_kg`/`muac_mm`, and optional `serial_number`.
 
 | Method | Endpoint | Auth Required | Purpose |
 |---|---|---|---|
 | `GET` | `/health` | No | Checks MySQL + MinIO bucket connectivity |
-| `POST` | `/api/v1/records/create-complete` | Yes | Upload metadata + both images in one request |
-| `POST` | `/api/v1/records/sync-complete` | Yes | Offline-first mobile sync with `is_synced` flag |
-| `GET` | `/api/v1/records/status/<record_id>` | Yes | Check upload status |
-| `GET` | `/api/v1/records/download/all` | Yes | Unbuffered streaming ZIP (CSV + JSON + images) |
-| `DELETE` | `/api/v1/records/delete/<record_id>` | Yes | Delete record from MySQL & images from MinIO |
+| `POST` | `/api/v1/records/create-complete` | Yes | Upload metadata + 1–5 images in one request |
+| `POST` | `/api/v1/records/sync-complete` | Yes | Offline-first mobile sync with `is_synced` flag (1–5 images) |
+| `GET` | `/api/v1/records/status/<record_id>` (or `/api/v1/records/<record_id>/status`) | Yes | Check upload status & uploaded image list |
+| `GET` | `/api/v1/records/download/all` | Yes | Unbuffered streaming ZIP (CSV + JSON + all images) |
+| `DELETE` | `/api/v1/records/delete/<record_id>` (or `/api/v1/records/<record_id>`) | Yes | Delete record from MySQL & all images from MinIO |
+
+### Example: Upload 5 Images in One Request
+```bash
+curl -X POST \
+  -H "ap-govt-data-collection-API-Key: YOUR_API_KEY" \
+  -F 'metadata={"timestamp":"2026-05-08T07:21:48.285952Z","age_month":46,"gender":"Male","height_cm":"98","weight_kg":"13","muac_mm":"155","oedema_checked_binary":"0","nutrition_status":"MAM","serial_number":"2854805021203"}' \
+  -F "photo_without_ruler_image1=@/path/to/image1.jpg" \
+  -F "photo_without_ruler_image2=@/path/to/image2.jpg" \
+  -F "photo_without_ruler_image3=@/path/to/image3.jpg" \
+  -F "photo_with_ruler_image1=@/path/to/image4.jpg" \
+  -F "photo_with_ruler_image2=@/path/to/image5.jpg" \
+  https://pediamorph-ai.tech/ap-govt-data-collection/api/v1/records/sync-complete
+```
+
+### Upgrading an Already-Running VPS Database to 5-Image Support
+```bash
+cd /opt/ap-govt-data-collection/AP-govt-field-data-collection-backend-MinIO
+git pull
+
+# 1. Run idempotent SQL migration (safe to run multiple times, preserves all data)
+set -a && source .env && set +a
+docker exec -i ap-govt-data-collection-mysql mysql -u root -p"$MYSQL_ROOT_PASSWORD" "$DB_NAME" < add_multi_image_columns.sql
+
+# 2. Rebuild API container (data in /srv/ap-govt-data-collection/data/* is untouched)
+docker compose up -d --build ap-govt-data-collection-api
+
+# 3. Update NGINX client_max_body_size to 85M & gracefully reload
+NGINX_CONF=/root/child-malnutrition-classification-production/production/nginx/nginx.conf
+cp deploy/nginx/nginx.conf "$NGINX_CONF"
+docker exec poshan_nginx nginx -t && docker exec poshan_nginx nginx -s reload
+```
 
 ---
 

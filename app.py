@@ -50,7 +50,8 @@ class Config:
     }
 
     MAX_IMAGE_SIZE = int(os.getenv("MAX_IMAGE_SIZE_MB", "16")) * 1024 * 1024
-    MAX_CONTENT_LENGTH = int(os.getenv("MAX_CONTENT_LENGTH_MB", "35")) * 1024 * 1024
+    MAX_CONTENT_LENGTH = int(os.getenv("MAX_CONTENT_LENGTH_MB", "85")) * 1024 * 1024
+    MAX_IMAGES_PER_RECORD = int(os.getenv("MAX_IMAGES_PER_RECORD", "5"))
 
     API_KEY = os.getenv("AP_GOVT_DATA_COLLECTION_API_KEY")
 
@@ -104,6 +105,46 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+# Allowed image form field names (Singora reference naming; 1 to MAX_IMAGES_PER_RECORD per request)
+ALLOWED_IMAGE_FIELDS = [
+    'photo_without_ruler_image1',
+    'photo_without_ruler_image2',
+    'photo_without_ruler_image3',
+    'photo_with_ruler_image1',
+    'photo_with_ruler_image2',
+    'photo_with_ruler_image3',
+]
+
+
+def parse_binary_bool(value):
+    """Normalize bool, 0/1 int, or '0'/'1'/'true'/'false' string to bool (or None if invalid)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ('1', 'true'):
+            return True
+        if lowered in ('0', 'false'):
+            return False
+    return None
+
+
+def extract_uploaded_images(files):
+    """Collect uploaded image bytes for ALLOWED_IMAGE_FIELDS (preserves field order)."""
+    images = {}
+    errors = []
+    for field_name in ALLOWED_IMAGE_FIELDS:
+        if field_name in files:
+            file_obj = files[field_name]
+            if file_obj and file_obj.filename != '':
+                images[field_name] = file_obj.read()
+            else:
+                errors.append(f'No file selected for {field_name}')
+    return images, errors
+
+
 # ============================================================================
 # DATABASE MODEL
 # ============================================================================
@@ -113,6 +154,7 @@ class NutritionRecord(db.Model):
 
     record_id = db.Column(db.String(36), primary_key=True)
     metadata_fingerprint = db.Column(db.String(64), nullable=False, index=True)
+    serial_number = db.Column(db.String(50), nullable=True, index=True)
     
     # Duplicate tracking
     is_duplicate = db.Column(db.Boolean, nullable=False, default=False)
@@ -132,21 +174,43 @@ class NutritionRecord(db.Model):
     upload_status = db.Column(db.String(20), nullable=False, default='WAITING_IMAGE_2', index=True)
     image1_uploaded = db.Column(db.Boolean, nullable=False, default=True)
     image2_uploaded = db.Column(db.Boolean, nullable=False, default=False)
+    image_count = db.Column(db.Integer, nullable=False, default=0)
 
-    # Image paths
-    image1_path = db.Column(db.String(500), nullable=False)
+    # Image paths (legacy columns + JSON map for multi-image support)
+    image1_path = db.Column(db.String(500), nullable=True)
     image2_path = db.Column(db.String(500), nullable=True)
+    image_paths = db.Column(db.Text, nullable=True)  # JSON object: {field_name: object_key}
 
     # Timestamps
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
+    def get_image_map(self):
+        """Return dict of {field_name: object_key}, falling back to legacy image1/image2 columns."""
+        if self.image_paths:
+            try:
+                parsed = json.loads(self.image_paths)
+                if isinstance(parsed, dict) and parsed:
+                    return parsed
+            except (json.JSONDecodeError, TypeError):
+                pass
+        legacy = {}
+        if self.image1_uploaded and self.image1_path:
+            legacy['photo_without_ruler_image1'] = self.image1_path
+        if self.image2_uploaded and self.image2_path:
+            legacy['photo_with_ruler_image2'] = self.image2_path
+        return legacy
+
     def to_dict(self):
+        image_map = self.get_image_map()
         return {
             'record_id': self.record_id,
+            'serial_number': self.serial_number,
             'upload_status': self.upload_status,
             'image1_uploaded': self.image1_uploaded,
-            'image2_uploaded': self.image2_uploaded
+            'image2_uploaded': self.image2_uploaded,
+            'image_count': self.image_count or len(image_map),
+            'uploaded_images': list(image_map.keys())
         }
 
 
@@ -225,8 +289,12 @@ class ValidationService:
                 errors['muac_mm'] = 'Must be a positive integer'
         
         if 'oedema_checked_binary' in metadata:
-            if not isinstance(metadata['oedema_checked_binary'], bool):
-                errors['oedema_checked_binary'] = 'Must be a boolean (true/false)'
+            if parse_binary_bool(metadata['oedema_checked_binary']) is None:
+                errors['oedema_checked_binary'] = "Must be a boolean (true/false) or binary ('0'/'1')"
+        
+        if 'serial_number' in metadata and metadata['serial_number'] is not None:
+            if not isinstance(metadata['serial_number'], (str, int)):
+                errors['serial_number'] = 'Must be a string'
         
         if 'nutrition_status' in metadata:
             if not metadata['nutrition_status'] or not isinstance(metadata['nutrition_status'], str):
@@ -293,6 +361,11 @@ class StorageService:
         except Exception as e:
             logger.error(f"S3/MinIO upload failed: {e}")
             return False, str(e)
+
+    @staticmethod
+    def store_named_image(record_id, field_name, image_data):
+        key = f"nutrition_records/{record_id}/{field_name}.jpg"
+        return StorageService.upload_to_s3(image_data, key)
 
     @staticmethod
     def store_image1(record_id, image_data):
@@ -586,12 +659,7 @@ class RecordService:
             if not record:
                 return False, {'error': 'NOT_FOUND', 'message': 'Record not found', 'record_id': record_id}, 404
             
-            return True, {
-                'record_id': record.record_id,
-                'upload_status': record.upload_status,
-                'image1_uploaded': record.image1_uploaded,
-                'image2_uploaded': record.image2_uploaded
-            }, 200
+            return True, record.to_dict(), 200
             
         except Exception as e:
             logger.error(f"Failed to get record status: {e}")
@@ -607,27 +675,23 @@ class RecordService:
                 return False, {'error': 'NOT_FOUND', 'message': 'Record not found', 'record_id': record_id}, 404
 
             deleted_images = []
+            image_map = record.get_image_map()
 
-            # Delete image1 from S3
-            if record.image1_path:
-                if StorageService.delete_from_s3(record.image1_path):
-                    deleted_images.append("image1")
-
-            # Delete image2 from S3
-            if record.image2_path:
-                if StorageService.delete_from_s3(record.image2_path):
-                    deleted_images.append("image2")
+            for field_name, path in image_map.items():
+                if StorageService.delete_from_s3(path):
+                    deleted_images.append(field_name)
 
             db.session.delete(record)
             db.session.commit()
 
-            logger.info(f"Nutrition record deleted: {record_id}")
+            logger.info(f"Nutrition record deleted: {record_id} ({len(deleted_images)} images)")
 
             return True, {
                 "status": "SUCCESS",
                 "message": "Record deleted successfully",
                 "record_id": record_id,
-                "deleted_images": deleted_images
+                "deleted_images": deleted_images,
+                "deleted_image_count": len(deleted_images)
             }, 200
 
         except Exception as e:
@@ -638,6 +702,123 @@ class RecordService:
                 "error": "INTERNAL_ERROR",
                 "message": "An internal error occurred"
             }, 500
+
+    @staticmethod
+    def create_multi_image_record(metadata, images_dict):
+        """Create a complete nutrition record with 1 to MAX_IMAGES_PER_RECORD images in one operation."""
+        uploaded_keys = {}
+        try:
+            # Validate metadata
+            is_valid, errors = ValidationService.validate_metadata(metadata)
+            if not is_valid:
+                return False, {'error': 'VALIDATION_ERROR', 'status_code': '400', 'message': 'Invalid metadata fields', 'field_errors': errors}, 400
+
+            max_images = app.config['MAX_IMAGES_PER_RECORD']
+            if not images_dict:
+                return False, {'error': 'MISSING_FIELD', 'status_code': '400', 'message': 'At least one image is required'}, 400
+            if len(images_dict) > max_images:
+                return False, {
+                    'error': 'TOO_MANY_IMAGES',
+                    'status_code': '400',
+                    'message': f'Maximum {max_images} images allowed per record, received {len(images_dict)}'
+                }, 400
+
+            # Validate every image before uploading any
+            for field_name, image_data in images_dict.items():
+                is_valid, error_msg = ValidationService.validate_image(image_data)
+                if not is_valid:
+                    return False, {'error': 'VALIDATION_ERROR', 'status_code': '400', 'message': f'{field_name}: {error_msg}'}, 400
+
+            # Normalize metadata fields
+            oedema_bool = parse_binary_bool(metadata['oedema_checked_binary'])
+            serial_number = str(metadata['serial_number']).strip() if metadata.get('serial_number') is not None else None
+            if serial_number == '':
+                serial_number = None
+
+            # Check for duplicate using fingerprint (normalized oedema for consistent hashing)
+            fingerprint_meta = dict(metadata)
+            fingerprint_meta['oedema_checked_binary'] = oedema_bool
+            fingerprint = IdempotencyService.compute_metadata_fingerprint(fingerprint_meta)
+            existing_records = IdempotencyService.find_duplicate_records(fingerprint)
+
+            # Generate unique record_id
+            record_id = str(uuid.uuid4())[:6]
+
+            # Store all images in MinIO/S3 (clean up already uploaded objects on failure)
+            for field_name, image_data in images_dict.items():
+                success, stored_key = StorageService.store_named_image(record_id, field_name, image_data)
+                if not success:
+                    for key in uploaded_keys.values():
+                        StorageService.delete_from_s3(key)
+                    return False, {'error': 'STORAGE_ERROR', 'status_code': '500', 'message': f'Failed to store {field_name}: {stored_key}'}, 500
+                uploaded_keys[field_name] = stored_key
+
+            # Mirror first two images into legacy columns for backward compatibility
+            keys_list = list(uploaded_keys.values())
+            image1_path = keys_list[0] if len(keys_list) >= 1 else None
+            image2_path = keys_list[1] if len(keys_list) >= 2 else None
+
+            new_record = NutritionRecord(
+                record_id=record_id,
+                metadata_fingerprint=fingerprint,
+                serial_number=serial_number,
+                is_duplicate=len(existing_records) > 0,
+                duplicate_of_ids=','.join([r.record_id for r in existing_records]) if existing_records else None,
+                timestamp=metadata['timestamp'],
+                age_month=int(metadata['age_month']),
+                gender=metadata['gender'],
+                height_cm=float(metadata['height_cm']),
+                weight_kg=float(metadata['weight_kg']),
+                muac_mm=int(metadata['muac_mm']),
+                oedema_checked_binary=oedema_bool,
+                nutrition_status=metadata['nutrition_status'],
+                upload_status='COMPLETE',
+                image1_uploaded=image1_path is not None,
+                image2_uploaded=image2_path is not None,
+                image_count=len(uploaded_keys),
+                image1_path=image1_path,
+                image2_path=image2_path,
+                image_paths=json.dumps(uploaded_keys)
+            )
+
+            db.session.add(new_record)
+            db.session.commit()
+
+            base_response = {
+                'status_code': '201',
+                'record_id': record_id,
+                'serial_number': serial_number,
+                'upload_status': 'COMPLETE',
+                'image1_uploaded': image1_path is not None,
+                'image2_uploaded': image2_path is not None,
+                'image_count': len(uploaded_keys),
+                'uploaded_images': list(uploaded_keys.keys()),
+            }
+
+            if existing_records:
+                duplicate_ids = [record.record_id for record in existing_records]
+                logger.warning(f"Duplicate nutritional data detected for new record {record_id}. Similar records: {duplicate_ids}")
+                base_response.update({
+                    'status': 'SUCCESS_WITH_WARNING',
+                    'is_duplicate': True,
+                    'message': f'Record created successfully, but similar data already exists in records: {", ".join(duplicate_ids)}',
+                    'duplicate_record_ids': duplicate_ids,
+                })
+                return True, base_response, 201
+            else:
+                logger.info(f"Complete nutrition record created: {record_id} ({len(uploaded_keys)} images)")
+                base_response.update({
+                    'status': 'SUCCESS',
+                    'is_duplicate': False,
+                })
+                return True, base_response, 201
+
+        except Exception as e:
+            db.session.rollback()
+            for key in uploaded_keys.values():
+                StorageService.delete_from_s3(key)
+            logger.error(f"Failed to create multi-image record: {e}")
+            return False, {'error': 'INTERNAL_ERROR', 'status_code': '500', 'message': 'An internal error occurred'}, 500
 
 
     @staticmethod
@@ -811,48 +992,34 @@ def health_check_home():
 @require_api_key
 def create_complete_nutrition_record():
     """
-    Create complete nutrition record with metadata and both images in one request
+    Create complete nutrition record with metadata and 1 to MAX_IMAGES_PER_RECORD (default 5) images.
     Endpoint: POST /api/v1/records/create-complete
     Content-Type: multipart/form-data
+    Accepted image fields: photo_without_ruler_image1..3, photo_with_ruler_image1..3 (max 5 per request)
     """
     try:
-        # Validate presence of all required fields
         if 'metadata' not in request.form:
-            return jsonify({'error': 'MISSING_FIELD','status_code':'400', 'message': 'Metadata is required'}), 400
-        
-        if 'photo_without_ruler_image1' not in request.files:
-            return jsonify({'error': 'MISSING_FIELD', 'status_code':'400','message': 'Image1 (photo_without_ruler_image1) is required'}), 400
-        
-        if 'photo_with_ruler_image2' not in request.files:
-            return jsonify({'error': 'MISSING_FIELD', 'status_code':'400','message': 'Image2 (photo_with_ruler_image2) is required'}), 400
-        
-        # Parse metadata JSON
+            return jsonify({'error': 'MISSING_FIELD', 'status_code': '400', 'message': 'Metadata is required'}), 400
+
         try:
             metadata = json.loads(request.form['metadata'])
         except json.JSONDecodeError:
-            return jsonify({'error': 'INVALID_JSON', 'status_code':'400','message': 'Invalid JSON in metadata field'}), 400
-        
-        # Get image files
-        image1_file = request.files['photo_without_ruler_image1']
-        image2_file = request.files['photo_with_ruler_image2']
-        
-        if image1_file.filename == '':
-            return jsonify({'error': 'VALIDATION_ERROR', 'status_code':'400','message': 'No image1 file selected'}), 400
-        
-        if image2_file.filename == '':
-            return jsonify({'error': 'VALIDATION_ERROR', 'status_code':'400','message': 'No image2 file selected'}), 400
-        
-        # Read image data
-        image1_data = image1_file.read()
-        image2_data = image2_file.read()
-        
-        # Call service to create complete record
-        success, response_data, status_code = RecordService.create_complete_record(
-            metadata, image1_data, image2_data
-        )
-        
+            return jsonify({'error': 'INVALID_JSON', 'status_code': '400', 'message': 'Invalid JSON in metadata field'}), 400
+
+        images_dict, file_errors = extract_uploaded_images(request.files)
+        if file_errors:
+            return jsonify({'error': 'VALIDATION_ERROR', 'status_code': '400', 'message': '; '.join(file_errors)}), 400
+
+        if not images_dict:
+            return jsonify({
+                'error': 'MISSING_FIELD',
+                'status_code': '400',
+                'message': f'At least 1 image is required (allowed fields: {", ".join(ALLOWED_IMAGE_FIELDS)})'
+            }), 400
+
+        success, response_data, status_code = RecordService.create_multi_image_record(metadata, images_dict)
         return jsonify(response_data), status_code
-        
+
     except Exception as e:
         db.session.rollback()
         logger.error(f"Create complete nutrition record error: {e}")
@@ -863,13 +1030,13 @@ def create_complete_nutrition_record():
 @require_api_key
 def sync_complete_nutrition_record():
     """
-    Create complete nutrition record with sync flag for mobile offline sync
+    Create complete nutrition record with sync flag for mobile offline sync (1 to MAX_IMAGES_PER_RECORD images).
     Endpoint: POST /api/v1/records/sync-complete
     Content-Type: multipart/form-data
+    Accepted image fields: photo_without_ruler_image1..3, photo_with_ruler_image1..3 (max 5 per request)
     Timeout: 5 minutes (300 seconds) - configure in Gunicorn/nginx
     """
     try:
-        # Validate presence of all required fields
         if 'metadata' not in request.form:
             return jsonify({
                 'error': 'MISSING_FIELD',
@@ -877,24 +1044,7 @@ def sync_complete_nutrition_record():
                 'message': 'Metadata is required',
                 'is_synced': False
             }), 400
-        
-        if 'photo_without_ruler_image1' not in request.files:
-            return jsonify({
-                'error': 'MISSING_FIELD',
-                'status_code': '400',
-                'message': 'Image1 (photo_without_ruler_image1) is required',
-                'is_synced': False
-            }), 400
-        
-        if 'photo_with_ruler_image2' not in request.files:
-            return jsonify({
-                'error': 'MISSING_FIELD',
-                'status_code': '400',
-                'message': 'Image2 (photo_with_ruler_image2) is required',
-                'is_synced': False
-            }), 400
-        
-        # Parse metadata JSON
+
         try:
             metadata = json.loads(request.form['metadata'])
         except json.JSONDecodeError:
@@ -904,45 +1054,34 @@ def sync_complete_nutrition_record():
                 'message': 'Invalid JSON in metadata field',
                 'is_synced': False
             }), 400
-        
-        # Get image files
-        image1_file = request.files['photo_without_ruler_image1']
-        image2_file = request.files['photo_with_ruler_image2']
-        
-        if image1_file.filename == '':
+
+        images_dict, file_errors = extract_uploaded_images(request.files)
+        if file_errors:
             return jsonify({
                 'error': 'VALIDATION_ERROR',
                 'status_code': '400',
-                'message': 'No image1 file selected',
+                'message': '; '.join(file_errors),
                 'is_synced': False
             }), 400
-        
-        if image2_file.filename == '':
+
+        if not images_dict:
             return jsonify({
-                'error': 'VALIDATION_ERROR',
+                'error': 'MISSING_FIELD',
                 'status_code': '400',
-                'message': 'No image2 file selected',
+                'message': f'At least 1 image is required (allowed fields: {", ".join(ALLOWED_IMAGE_FIELDS)})',
                 'is_synced': False
             }), 400
-        
-        # Read image data
-        image1_data = image1_file.read()
-        image2_data = image2_file.read()
-        
-        # Call service to create complete record
-        success, response_data, status_code = RecordService.create_complete_record(
-            metadata, image1_data, image2_data
-        )
-        
-        # Add is_synced flag to response
+
+        success, response_data, status_code = RecordService.create_multi_image_record(metadata, images_dict)
+
         if success and status_code == 201:
             response_data['is_synced'] = True
-            logger.info(f"Record {response_data.get('record_id')} synced successfully")
+            logger.info(f"Record {response_data.get('record_id')} synced successfully ({response_data.get('image_count')} images)")
         else:
             response_data['is_synced'] = False
-        
+
         return jsonify(response_data), status_code
-        
+
     except Exception as e:
         db.session.rollback()
         logger.error(f"Sync complete nutrition record error: {e}")
@@ -954,11 +1093,12 @@ def sync_complete_nutrition_record():
 
 
 @app.route('/api/v1/records/status/<record_id>', methods=['GET'])
+@app.route('/api/v1/records/<record_id>/status', methods=['GET'])
 @require_api_key
 def get_nutrition_record_status(record_id):
     """
     Get upload status of a nutrition record
-    Endpoint: GET /api/v1/records/status/{record_id}
+    Endpoints: GET /api/v1/records/status/{record_id} | GET /api/v1/records/{record_id}/status
     """
     try:
         success, response_data, status_code = RecordService.get_record_status(record_id)
@@ -970,9 +1110,10 @@ def get_nutrition_record_status(record_id):
 
 
 @app.route('/api/v1/records/delete/<record_id>', methods=['DELETE'])
+@app.route('/api/v1/records/<record_id>', methods=['DELETE'])
 @require_api_key
 def delete_nutrition_record(record_id):
-    """Delete a nutrition record and its associated images"""
+    """Delete a nutrition record and all its associated images"""
     try:
         success, response_data, status_code = RecordService.delete_record(record_id)
         return jsonify(response_data), status_code
@@ -1006,21 +1147,25 @@ def download_all_nutrition_records():
         # ===============================
         # BUILD METADATA (CSV + JSON)
         # ===============================
-        csv_lines = ["record_id,timestamp,age_month,gender,height_cm,weight_kg,muac_mm,"
-                     "oedema_checked_binary,nutrition_status,upload_status,image1_uploaded,"
+        csv_lines = ["record_id,serial_number,timestamp,age_month,gender,height_cm,weight_kg,muac_mm,"
+                     "oedema_checked_binary,nutrition_status,upload_status,image_count,image1_uploaded,"
                      "image2_uploaded,is_duplicate,duplicate_of_ids,created_at,updated_at\n"]
         json_data = []
 
         for record in records:
+            image_map = record.get_image_map()
+            zip_image_paths = {field: f"{record.record_id}/{field}.jpg" for field in image_map}
+
             csv_lines.append(
-                f"{record.record_id},{record.timestamp},{record.age_month},{record.gender},"
+                f"{record.record_id},{record.serial_number or ''},{record.timestamp},{record.age_month},{record.gender},"
                 f"{record.height_cm},{record.weight_kg},{record.muac_mm},"
                 f"{record.oedema_checked_binary},{record.nutrition_status},{record.upload_status},"
-                f"{record.image1_uploaded},{record.image2_uploaded},{record.is_duplicate},"
+                f"{len(image_map)},{record.image1_uploaded},{record.image2_uploaded},{record.is_duplicate},"
                 f"{record.duplicate_of_ids or ''},{record.created_at},{record.updated_at}\n"
             )
             json_data.append({
                 'record_id': record.record_id,
+                'serial_number': record.serial_number,
                 'timestamp': record.timestamp,
                 'age_month': record.age_month,
                 'gender': record.gender,
@@ -1030,43 +1175,29 @@ def download_all_nutrition_records():
                 'oedema_checked_binary': record.oedema_checked_binary,
                 'nutrition_status': record.nutrition_status,
                 'upload_status': record.upload_status,
+                'image_count': len(image_map),
                 'image1_uploaded': record.image1_uploaded,
                 'image2_uploaded': record.image2_uploaded,
                 'is_duplicate': record.is_duplicate,
                 'duplicate_of_ids': record.duplicate_of_ids,
-                'image1_path': f"{record.record_id}/image1_without_ruler.jpg" if record.image1_uploaded else None,
-                'image2_path': f"{record.record_id}/image2_with_ruler.jpg" if record.image2_uploaded else None,
+                'image_paths': zip_image_paths,
                 'created_at': record.created_at.isoformat() if record.created_at else None,
                 'updated_at': record.updated_at.isoformat() if record.updated_at else None,
             })
 
             # ===============================
-            # STREAM IMAGE1 FROM S3
+            # STREAM ALL RECORD IMAGES FROM S3/MINIO
             # ===============================
-            if record.image1_uploaded and record.image1_path:
+            for field_name, path in image_map.items():
                 try:
-                    key = StorageService.extract_key_from_url(record.image1_path)
+                    key = StorageService.extract_key_from_url(path)
                     if not key:
-                        raise ValueError(f"Could not parse S3 key from: {record.image1_path}")
+                        raise ValueError(f"Could not parse S3 key from: {path}")
                     s3_response = s3.get_object(Bucket=bucket, Key=key)
                     image_bytes = s3_response["Body"].read()
-                    zf.writestr(f"{record.record_id}/image1_without_ruler.jpg", image_bytes)
+                    zf.writestr(f"{record.record_id}/{field_name}.jpg", image_bytes)
                 except Exception as e:
-                    logger.warning(f"Failed to fetch image1 for {record.record_id}: {e}")
-
-            # ===============================
-            # STREAM IMAGE2 FROM S3
-            # ===============================
-            if record.image2_uploaded and record.image2_path:
-                try:
-                    key = StorageService.extract_key_from_url(record.image2_path)
-                    if not key:
-                        raise ValueError(f"Could not parse S3 key from: {record.image2_path}")
-                    s3_response = s3.get_object(Bucket=bucket, Key=key)
-                    image_bytes = s3_response["Body"].read()
-                    zf.writestr(f"{record.record_id}/image2_with_ruler.jpg", image_bytes)
-                except Exception as e:
-                    logger.warning(f"Failed to fetch image2 for {record.record_id}: {e}")
+                    logger.warning(f"Failed to fetch {field_name} for {record.record_id}: {e}")
 
         # Add metadata files — encode to bytes, zipstream requires bytes not str
         zf.writestr('nutrition_records_metadata.csv', ''.join(csv_lines).encode('utf-8'))

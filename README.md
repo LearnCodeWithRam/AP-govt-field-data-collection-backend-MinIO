@@ -10,7 +10,7 @@ Poshan Drishti is a Flask-based REST API for managing child nutrition records wi
 ## Key Features
 
 ### Core Functionality
-- **Single Request Upload**: Unified endpoint for uploading both images and metadata in one API call
+- **Single Request Multi-Image Upload**: Unified endpoint for uploading metadata and **1–5 images** in one API call (`photo_without_ruler_image1..3`, `photo_with_ruler_image1..3`, configurable via `MAX_IMAGES_PER_RECORD`)
 - **Sync Endpoint**: Dedicated `/sync-complete` endpoint for mobile offline sync with `is_synced` flag
 - **AWS S3 Storage**: Cloud-based image storage with automatic IAM role support for EC2
 - **Intelligent Duplicate Detection**: Hash-based detection with `is_duplicate` flag and duplicate tracking
@@ -999,9 +999,17 @@ limitations under the License.
 
 ## Version
 
-Current Version: 3.1.0
+Current Version: 3.2.0
 
 ### Changelog
+
+**v3.2.0** (2026-12-23)
+- Added multi-image upload support (**1–5 images per request**, configurable via `MAX_IMAGES_PER_RECORD`) following the `singora_app` field convention (`photo_without_ruler_image1..3`, `photo_with_ruler_image1..3`)
+- Added `serial_number`, `image_count`, and `image_paths` (JSON map) to `nutrition_records`, plus idempotent migration script `add_multi_image_columns.sql`
+- Accepted `oedema_checked_binary` as bool, `0`/`1` int, or `"0"`/`"1"`/`"true"`/`"false"` string and optional `serial_number` in metadata
+- Added Singora-compatible route aliases: `GET /api/v1/records/<record_id>/status` and `DELETE /api/v1/records/<record_id>`
+- Updated `download/all` and `delete` to handle all images per record, and added orphan-object cleanup on failed uploads
+- Raised default `MAX_CONTENT_LENGTH_MB` and NGINX `client_max_body_size` from `35M` to `85M` (covers 5 × 16 MB + overhead)
 
 **v3.1.0** (2026-12-23)
 - Migrated backend to self-hosted **MySQL 8.0 + MinIO** S3-compatible storage on Hostinger KVM 4 VPS
