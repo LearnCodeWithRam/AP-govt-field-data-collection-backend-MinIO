@@ -35,7 +35,7 @@ docker run --rm \
   --network "${DOCKER_NET}" \
   -v "${MINIO_BACKUP_DIR}:/backup" \
   -e "MC_HOST_local=http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@ap-govt-data-collection-minio:9000" \
-  minio/mc:RELEASE.2025-02-21T16-00-46Z \
+  pgsty/mc:latest \
   mirror --overwrite "local/${S3_BUCKET}" "/backup/${S3_BUCKET}"
 
 # Prune old local SQL dumps
